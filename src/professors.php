@@ -32,6 +32,7 @@ function professorStandings(int $professorId): array {
         JOIN grade_templates gt ON gt.template_id = ec.template_id
         JOIN users u ON u.user_id = ec.user_id
         WHERE gt.user_id = ? AND ec.user_id <> ? AND u.role_id <> 2
+          AND ec.is_archived = FALSE
         ORDER BY ec.template_id, u.full_name, u.email
     ');
     $enrollmentStmt->execute([$professorId, $professorId]);

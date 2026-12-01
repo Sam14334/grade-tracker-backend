@@ -7,10 +7,10 @@ declare(strict_types=1);
 function enrollmentListByUser(PDO $conn, int $userId): array {
     $stmt = $conn->prepare("
         SELECT gt.template_id, gt.course_code, gt.course_title, gt.course_unit, gt.class_code,
-               ec.enrollment_id, ec.target_grade, gt.created_at
+               ec.enrollment_id, ec.target_grade, ec.is_archived, gt.created_at
         FROM grade_templates gt
         JOIN enrolled_courses ec ON gt.template_id = ec.template_id
-        WHERE ec.user_id = ?
+        WHERE ec.user_id = ? AND ec.is_archived = FALSE
         ORDER BY gt.created_at DESC
     ");
     $stmt->execute([$userId]);
@@ -19,7 +19,7 @@ function enrollmentListByUser(PDO $conn, int $userId): array {
 
 function enrollmentFindForUser(PDO $conn, int $enrollmentId, int $userId): ?array {
     $stmt = $conn->prepare("
-        SELECT ec.enrollment_id, ec.target_grade, gt.template_id, gt.course_code, gt.course_title, gt.course_unit
+        SELECT ec.enrollment_id, ec.target_grade, ec.is_archived, gt.template_id, gt.course_code, gt.course_title, gt.course_unit
         FROM enrolled_courses ec
         JOIN grade_templates gt ON gt.template_id = ec.template_id
         WHERE ec.enrollment_id = ? AND ec.user_id = ?
@@ -42,13 +42,13 @@ function enrollmentCreate(PDO $conn, int $userId, int $templateId): ?int {
 }
 
 function enrollmentDeleteForUser(PDO $conn, int $enrollmentId, int $userId): bool {
-    $stmt = $conn->prepare("DELETE FROM enrolled_courses WHERE enrollment_id = ? AND user_id = ?");
+    $stmt = $conn->prepare("DELETE FROM enrolled_courses WHERE enrollment_id = ? AND user_id = ? AND is_archived = FALSE");
     $stmt->execute([$enrollmentId, $userId]);
     return $stmt->rowCount() === 1;
 }
 
 function enrollmentUpdateTarget(PDO $conn, int $enrollmentId, int $userId, float $target): bool {
-    $stmt = $conn->prepare("UPDATE enrolled_courses SET target_grade = ? WHERE enrollment_id = ? AND user_id = ?");
+    $stmt = $conn->prepare("UPDATE enrolled_courses SET target_grade = ? WHERE enrollment_id = ? AND user_id = ? AND is_archived = FALSE");
     $stmt->execute([$target, $enrollmentId, $userId]);
     return $stmt->rowCount() === 1;
 }
@@ -69,7 +69,7 @@ function scoreInsertStatement(PDO $conn, string $period): PDOStatement {
         (enrollment_id, {$column}, assessment_title, raw_score, total_items)
         SELECT ec.enrollment_id, tc.id, ?, ?, ? FROM enrolled_courses ec
         JOIN {$table} tc ON tc.template_id = ec.template_id
-        WHERE ec.enrollment_id = ? AND ec.user_id = ? AND tc.id = ?");
+        WHERE ec.enrollment_id = ? AND ec.user_id = ? AND ec.is_archived = FALSE AND tc.id = ?");
 }
 
 //student core logic
@@ -137,6 +137,23 @@ function courseDetail(int $userId, int $enrollmentId): array {
     $course = enrollmentFindForUser($conn, $enrollmentId, $userId);
     if (!$course) throw new ApiException('Course not found in your enrollments.', 404);
 
+    if (filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+        $stmt = $conn->prepare("
+            SELECT snapshot::text
+            FROM archived_semesters
+            WHERE enrollment_id = ? AND user_id = ? AND restored_at IS NULL
+        ");
+        $stmt->execute([$enrollmentId, $userId]);
+        $snapshot = $stmt->fetchColumn();
+        $detail = is_string($snapshot) ? json_decode($snapshot, true) : null;
+        if (!is_array($detail) || !isset($detail['course']) || !is_array($detail['course'])) {
+            throw new RuntimeException('Archived course snapshot is missing or invalid.');
+        }
+        $detail['course']['isArchived'] = true;
+        $detail['csrfToken'] = csrfToken();
+        return $detail;
+    }
+
     $templateId = (int)$course['template_id'];
     $components = loadTemplateComponents($conn, $templateId);
     $scores = loadEnrollmentScores($conn, $enrollmentId, $templateId);
@@ -155,6 +172,7 @@ function courseDetail(int $userId, int $enrollmentId): array {
             'title' => $course['course_title'],
             'units' => (float)$course['course_unit'],
             'target' => (float)$course['target_grade'],
+            'isArchived' => filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN),
         ],
         'components' => $components,
         'entries' => $entriesByComponent,
@@ -170,6 +188,9 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
     $conn = db();
     $course = enrollmentFindForUser($conn, $enrollmentId, $userId);
     if (!$course) throw new ApiException('Course not found in your enrollments.', 404);
+    if (filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+        throw new ApiException('Restore this course before changing its scores.', 409);
+    }
 
     $components = loadTemplateComponents($conn, (int)$course['template_id']);
     $componentIds = array_column($components, 'id');
@@ -237,6 +258,16 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
 
     try {
         $conn->beginTransaction();
+        $stmt = $conn->prepare("
+            SELECT is_archived FROM enrolled_courses
+            WHERE enrollment_id = ? AND user_id = ? FOR UPDATE
+        ");
+        $stmt->execute([$enrollmentId, $userId]);
+        $lockedCourse = $stmt->fetch();
+        if (!$lockedCourse) throw new ApiException('Course not found in your enrollments.', 404);
+        if (filter_var($lockedCourse['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+            throw new ApiException('Restore this course before changing its scores.', 409);
+        }
         scoreDeleteForEnrollment($conn, $enrollmentId, $userId);
 
         $insertStatements = [];
@@ -296,7 +327,16 @@ function enrollCourse(int $userId, array $input): array {
 
 function unenrollCourse(int $userId, int $enrollmentId): array {
     $conn = db();
+    $course = enrollmentFindForUser($conn, $enrollmentId, $userId);
+    if (!$course) throw new ApiException('Course not found in your enrollments.', 404);
+    if (filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+        throw new ApiException('Restore this course before removing it from your enrollments.', 409);
+    }
     if (!enrollmentDeleteForUser($conn, $enrollmentId, $userId)) {
+        $course = enrollmentFindForUser($conn, $enrollmentId, $userId);
+        if ($course && filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+            throw new ApiException('Restore this course before removing it from your enrollments.', 409);
+        }
         throw new ApiException('Course not found in your enrollments.', 404);
     }
     return ['redirect' => 'student_dashboard.html?unenrolled=success#grades'];
@@ -309,7 +349,16 @@ function saveTargetGrade(int $userId, int $enrollmentId, array $input): array {
     }
 
     $conn = db();
+    $course = enrollmentFindForUser($conn, $enrollmentId, $userId);
+    if (!$course) throw new ApiException('Course not found in your enrollments.', 404);
+    if (filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+        throw new ApiException('Restore this course before changing its target grade.', 409);
+    }
     if (!enrollmentUpdateTarget($conn, $enrollmentId, $userId, $target)) {
+        $course = enrollmentFindForUser($conn, $enrollmentId, $userId);
+        if ($course && filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+            throw new ApiException('Restore this course before changing its target grade.', 409);
+        }
         throw new ApiException('Could not save the target grade. Please try again.', 404);
     }
 
@@ -319,6 +368,262 @@ function saveTargetGrade(int $userId, int $enrollmentId, array $input): array {
         'analytics' => studentDashboardAnalytics($courses),
         'redirect' => 'student_dashboard.html?target=saved#grades',
     ];
+}
+
+function archiveSemesterName(array $input, bool $required = false): string {
+    if ($required && !isset($input['semesterName'])) {
+        throw new ApiException('Semester name is required.', 422);
+    }
+    $name = $input['semesterName'] ?? 'Archived semester';
+    if (!is_string($name)) throw new ApiException('Semester name must be text.', 422);
+    $name = trim($name);
+    if ($name === '') {
+        if ($required) throw new ApiException('Semester name is required.', 422);
+        $name = 'Archived semester';
+    }
+    $nameLength = preg_match_all('/./us', $name);
+    if ($nameLength === false || $nameLength > 100) {
+        throw new ApiException('Semester name must be 100 characters or fewer.', 422);
+    }
+    return $name;
+}
+
+function studentArchive(int $userId): array {
+    $stmt = db()->prepare("
+        SELECT archive_id, enrollment_id, semester_name, snapshot::text AS snapshot, archived_at
+        FROM archived_semesters
+        WHERE user_id = ? AND restored_at IS NULL
+        ORDER BY archived_at DESC, archive_id DESC
+    ");
+    $stmt->execute([$userId]);
+
+    $semesters = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $snapshot = json_decode($row['snapshot'], true);
+        if (!is_array($snapshot)) {
+            throw new RuntimeException('An archived course snapshot is invalid.');
+        }
+        if (!isset($snapshot['course']) || !is_array($snapshot['course'])) {
+            throw new RuntimeException('An archived course snapshot is invalid.');
+        }
+        $snapshot['course']['isArchived'] = true;
+        $name = $row['semester_name'];
+        if (!isset($semesters[$name])) {
+            $semesters[$name] = [
+                'name' => $name,
+                'archivedAt' => $row['archived_at'],
+                'courses' => [],
+            ];
+        }
+        $semesters[$name]['courses'][] = [
+            'archiveId' => (int)$row['archive_id'],
+            'enrollmentId' => $row['enrollment_id'] === null ? null : (int)$row['enrollment_id'],
+            'canRestore' => $row['enrollment_id'] !== null,
+            'archivedAt' => $row['archived_at'],
+            'snapshot' => $snapshot,
+        ];
+    }
+
+    return ['semesters' => array_values($semesters)];
+}
+
+function archiveEnrollmentSnapshot(PDO $conn, int $userId, int $enrollmentId, string $semesterName): array {
+    $detail = courseDetail($userId, $enrollmentId);
+    unset($detail['csrfToken']);
+    $snapshot = json_encode($detail, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($snapshot === false) throw new RuntimeException('Could not encode course archive snapshot.');
+
+    $stmt = $conn->prepare("
+        INSERT INTO archived_semesters (user_id, enrollment_id, semester_name, snapshot)
+        VALUES (?, ?, ?, CAST(? AS JSONB))
+        RETURNING archive_id, archived_at
+    ");
+    $stmt->execute([$userId, $enrollmentId, $semesterName, $snapshot]);
+    $archive = $stmt->fetch();
+    $stmt = $conn->prepare("
+        UPDATE enrolled_courses SET is_archived = TRUE
+        WHERE enrollment_id = ? AND user_id = ? AND is_archived = FALSE
+    ");
+    $stmt->execute([$enrollmentId, $userId]);
+    if ($stmt->rowCount() !== 1) throw new RuntimeException('Enrollment changed while archiving.');
+
+    return [
+        'archiveId' => (int)$archive['archive_id'],
+        'enrollmentId' => $enrollmentId,
+        'semesterName' => $semesterName,
+        'archivedAt' => $archive['archived_at'],
+    ];
+}
+
+function archiveStudentCourse(int $userId, int $enrollmentId, array $input): array {
+    $conn = db();
+    $semesterName = archiveSemesterName($input);
+
+    try {
+        $conn->beginTransaction();
+        $stmt = $conn->prepare("
+            SELECT is_archived FROM enrolled_courses
+            WHERE enrollment_id = ? AND user_id = ? FOR UPDATE
+        ");
+        $stmt->execute([$enrollmentId, $userId]);
+        $course = $stmt->fetch();
+        if (!$course) throw new ApiException('Course not found in your enrollments.', 404);
+        if (filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+            throw new ApiException('This course is already archived.', 409);
+        }
+
+        $archive = archiveEnrollmentSnapshot($conn, $userId, $enrollmentId, $semesterName);
+        $conn->commit();
+    } catch (Throwable $e) {
+        if ($conn->inTransaction()) $conn->rollBack();
+        if ($e instanceof ApiException) throw $e;
+        error_log('Course archive failed: ' . $e->getMessage());
+        throw new ApiException('Could not archive this course. Please try again.', 500);
+    }
+
+    return $archive;
+}
+
+function archiveStudentSemester(int $userId, array $input): array {
+    $semesterName = archiveSemesterName($input);
+    $ids = $input['enrollmentIds'] ?? null;
+    if (!is_array($ids) || count($ids) === 0) {
+        throw new ApiException('Select at least one course to archive.', 422);
+    }
+
+    $enrollmentIds = [];
+    foreach ($ids as $id) {
+        if (!is_int($id) && !is_string($id)) {
+            throw new ApiException('Course selections must contain unique valid enrollment IDs.', 422);
+        }
+        $parsed = filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($parsed === false || isset($enrollmentIds[$parsed])) {
+            throw new ApiException('Course selections must contain unique valid enrollment IDs.', 422);
+        }
+        $enrollmentIds[$parsed] = $parsed;
+    }
+    $enrollmentIds = array_values($enrollmentIds);
+    sort($enrollmentIds, SORT_NUMERIC);
+
+    $conn = db();
+    try {
+        $conn->beginTransaction();
+        $placeholders = implode(', ', array_fill(0, count($enrollmentIds), '?'));
+        $stmt = $conn->prepare("
+            SELECT enrollment_id, is_archived
+            FROM enrolled_courses
+            WHERE user_id = ? AND enrollment_id IN ({$placeholders})
+            ORDER BY enrollment_id
+            FOR UPDATE
+        ");
+        $stmt->execute(array_merge([$userId], $enrollmentIds));
+        $courses = $stmt->fetchAll();
+        if (count($courses) !== count($enrollmentIds)) {
+            throw new ApiException('One or more selected courses were not found in your enrollments.', 404);
+        }
+        foreach ($courses as $course) {
+            if (filter_var($course['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+                throw new ApiException('All selected courses must be active before archiving the semester.', 409);
+            }
+        }
+
+        $archives = [];
+        foreach ($enrollmentIds as $enrollmentId) {
+            $archives[] = archiveEnrollmentSnapshot($conn, $userId, $enrollmentId, $semesterName);
+        }
+        $conn->commit();
+    } catch (Throwable $e) {
+        if ($conn->inTransaction()) $conn->rollBack();
+        if ($e instanceof ApiException) throw $e;
+        error_log('Semester archive failed: ' . $e->getMessage());
+        throw new ApiException('Could not archive this semester. Please try again.', 500);
+    }
+
+    return ['semesterName' => $semesterName, 'courses' => $archives];
+}
+
+function restoreStudentCourse(int $userId, int $enrollmentId): array {
+    $conn = db();
+    try {
+        $conn->beginTransaction();
+        $stmt = $conn->prepare("
+            SELECT ec.is_archived, a.archive_id
+            FROM enrolled_courses ec
+            JOIN archived_semesters a ON a.enrollment_id = ec.enrollment_id
+                AND a.user_id = ec.user_id AND a.restored_at IS NULL
+            WHERE ec.enrollment_id = ? AND ec.user_id = ?
+            FOR UPDATE OF ec, a
+        ");
+        $stmt->execute([$enrollmentId, $userId]);
+        $archive = $stmt->fetch();
+        if (!$archive || !filter_var($archive['is_archived'], FILTER_VALIDATE_BOOLEAN)) {
+            throw new ApiException('Archived course not found.', 404);
+        }
+
+        $stmt = $conn->prepare("
+            UPDATE enrolled_courses SET is_archived = FALSE
+            WHERE enrollment_id = ? AND user_id = ?
+        ");
+        $stmt->execute([$enrollmentId, $userId]);
+        $stmt = $conn->prepare("
+            UPDATE archived_semesters SET restored_at = CURRENT_TIMESTAMP
+            WHERE archive_id = ? AND user_id = ? AND restored_at IS NULL
+        ");
+        $stmt->execute([(int)$archive['archive_id'], $userId]);
+        if ($stmt->rowCount() !== 1) throw new RuntimeException('Archive changed while restoring.');
+        $conn->commit();
+    } catch (Throwable $e) {
+        if ($conn->inTransaction()) $conn->rollBack();
+        if ($e instanceof ApiException) throw $e;
+        error_log('Course restore failed: ' . $e->getMessage());
+        throw new ApiException('Could not restore this course. Please try again.', 500);
+    }
+
+    return ['restored' => true, 'enrollmentId' => $enrollmentId];
+}
+
+function restoreStudentSemester(int $userId, array $input): array {
+    $semesterName = archiveSemesterName($input, true);
+    $conn = db();
+    try {
+        $conn->beginTransaction();
+        $stmt = $conn->prepare("
+            SELECT ec.enrollment_id, a.archive_id
+            FROM enrolled_courses ec
+            JOIN archived_semesters a ON a.enrollment_id = ec.enrollment_id
+                AND a.user_id = ec.user_id AND a.restored_at IS NULL
+            WHERE ec.user_id = ? AND a.semester_name = ? AND ec.is_archived = TRUE
+            ORDER BY ec.enrollment_id
+            FOR UPDATE OF ec, a
+        ");
+        $stmt->execute([$userId, $semesterName]);
+        $archives = $stmt->fetchAll();
+        if (!$archives) throw new ApiException('Archived semester not found.', 404);
+
+        $enrollmentStmt = $conn->prepare("
+            UPDATE enrolled_courses SET is_archived = FALSE
+            WHERE enrollment_id = ? AND user_id = ? AND is_archived = TRUE
+        ");
+        $archiveStmt = $conn->prepare("
+            UPDATE archived_semesters SET restored_at = CURRENT_TIMESTAMP
+            WHERE archive_id = ? AND user_id = ? AND restored_at IS NULL
+        ");
+        foreach ($archives as $archive) {
+            $enrollmentStmt->execute([(int)$archive['enrollment_id'], $userId]);
+            $archiveStmt->execute([(int)$archive['archive_id'], $userId]);
+            if ($enrollmentStmt->rowCount() !== 1 || $archiveStmt->rowCount() !== 1) {
+                throw new RuntimeException('Archived semester changed while restoring.');
+            }
+        }
+        $conn->commit();
+    } catch (Throwable $e) {
+        if ($conn->inTransaction()) $conn->rollBack();
+        if ($e instanceof ApiException) throw $e;
+        error_log('Semester restore failed: ' . $e->getMessage());
+        throw new ApiException('Could not restore this semester. Please try again.', 500);
+    }
+
+    return ['restored' => true, 'semesterName' => $semesterName, 'restoredCourses' => count($archives)];
 }
 
 //route handler
@@ -334,6 +639,39 @@ function studentDashboardController(): void {
         'targetGrades' => allowedTargetGrades(),
         'csrfToken' => csrfToken(),
     ]);
+}
+
+function studentArchiveController(): void {
+    $user = requireStudent();
+    jsonSuccess(studentArchive($user['userId']));
+}
+
+function studentSemesterArchiveController(): void {
+    $user = requireStudent();
+    $data = requestData();
+    requireCsrf($data);
+    jsonSuccess(archiveStudentSemester($user['userId'], $data));
+}
+
+function studentSemesterRestoreController(): void {
+    $user = requireStudent();
+    $data = requestData();
+    requireCsrf($data);
+    jsonSuccess(restoreStudentSemester($user['userId'], $data));
+}
+
+function studentCourseArchiveController(array $params): void {
+    $user = requireStudent();
+    $data = requestData();
+    requireCsrf($data);
+    jsonSuccess(archiveStudentCourse($user['userId'], (int)$params['id'], $data));
+}
+
+function studentCourseRestoreController(array $params): void {
+    $user = requireStudent();
+    $data = requestData();
+    requireCsrf($data);
+    jsonSuccess(restoreStudentCourse($user['userId'], (int)$params['id']));
 }
 
 function studentCourseController(array $params): void {
