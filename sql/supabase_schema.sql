@@ -104,6 +104,22 @@ CREATE INDEX IF NOT EXISTS idx_archived_semesters_user ON archived_semesters(use
 CREATE UNIQUE INDEX IF NOT EXISTS idx_archived_semesters_active_enrollment
     ON archived_semesters(enrollment_id) WHERE restored_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS professor_archived_templates (
+    archive_id SERIAL PRIMARY KEY,
+    professor_id INT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    template_id INT REFERENCES grade_templates(template_id) ON DELETE SET NULL,
+    semester_name VARCHAR(100) NOT NULL,
+    snapshot JSONB NOT NULL,
+    archived_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    restored_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_professor_archived_templates_user
+    ON professor_archived_templates(professor_id, archived_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_professor_archived_templates_active_template
+    ON professor_archived_templates(template_id)
+    WHERE template_id IS NOT NULL AND restored_at IS NULL;
+
 -- Already present in the live database; included here for fresh installations.
 CREATE TABLE IF NOT EXISTS student_component_scores (
     score_id SERIAL PRIMARY KEY,
@@ -147,5 +163,6 @@ ALTER TABLE midterms_template_components ENABLE ROW LEVEL SECURITY;
 ALTER TABLE finals_template_components ENABLE ROW LEVEL SECURITY;
 ALTER TABLE enrolled_courses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE archived_semesters ENABLE ROW LEVEL SECURITY;
+ALTER TABLE professor_archived_templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE student_component_scores ENABLE ROW LEVEL SECURITY;
 ALTER TABLE coursework_items ENABLE ROW LEVEL SECURITY;

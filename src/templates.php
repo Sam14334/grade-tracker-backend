@@ -90,6 +90,10 @@ function templateListByUser(PDO $conn, int $userId): array {
         SELECT template_id, course_code, course_title, course_unit, class_code
         FROM grade_templates
         WHERE user_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM professor_archived_templates a
+              WHERE a.template_id = grade_templates.template_id AND a.restored_at IS NULL
+          )
         ORDER BY created_at DESC
     ");
     $stmt->execute([$userId]);
@@ -101,6 +105,10 @@ function templateFindOwned(PDO $conn, int $templateId, int $userId): ?array {
         SELECT template_id, course_code, course_title, course_unit, class_code
         FROM grade_templates
         WHERE template_id = ? AND user_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM professor_archived_templates a
+              WHERE a.template_id = grade_templates.template_id AND a.restored_at IS NULL
+          )
         LIMIT 1
     ");
     $stmt->execute([$templateId, $userId]);
@@ -109,14 +117,32 @@ function templateFindOwned(PDO $conn, int $templateId, int $userId): ?array {
 }
 
 function templateFindByClassCode(PDO $conn, string $classCode): ?array {
-    $stmt = $conn->prepare("SELECT template_id, course_code, course_title FROM grade_templates WHERE class_code = ? LIMIT 1");
+    $stmt = $conn->prepare("
+        SELECT template_id, course_code, course_title
+        FROM grade_templates
+        WHERE class_code = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM professor_archived_templates a
+              WHERE a.template_id = grade_templates.template_id AND a.restored_at IS NULL
+          )
+        LIMIT 1
+    ");
     $stmt->execute([$classCode]);
     $row = $stmt->fetch();
     return $row ?: null;
 }
 
 function templateLockOwned(PDO $conn, int $templateId, int $userId): ?array {
-    $stmt = $conn->prepare("SELECT template_id FROM grade_templates WHERE template_id = ? AND user_id = ? FOR UPDATE");
+    $stmt = $conn->prepare("
+        SELECT template_id
+        FROM grade_templates
+        WHERE template_id = ? AND user_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM professor_archived_templates a
+              WHERE a.template_id = grade_templates.template_id AND a.restored_at IS NULL
+          )
+        FOR UPDATE
+    ");
     $stmt->execute([$templateId, $userId]);
     $row = $stmt->fetch();
     return $row ?: null;
@@ -144,7 +170,14 @@ function templateUpdateDetails(PDO $conn, int $templateId, int $userId, string $
 }
 
 function templateDeleteOwned(PDO $conn, int $templateId, int $userId): bool {
-    $stmt = $conn->prepare("DELETE FROM grade_templates WHERE template_id = ? AND user_id = ?");
+    $stmt = $conn->prepare("
+        DELETE FROM grade_templates
+        WHERE template_id = ? AND user_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM professor_archived_templates a
+              WHERE a.template_id = grade_templates.template_id AND a.restored_at IS NULL
+          )
+    ");
     $stmt->execute([$templateId, $userId]);
     return $stmt->rowCount() === 1;
 }
