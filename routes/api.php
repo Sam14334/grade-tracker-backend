@@ -33,7 +33,6 @@ $router->get('/student/archive', 'studentArchiveController');
 $router->post('/student/semesters/archive', 'studentSemesterArchiveController');
 $router->post('/student/semesters/restore', 'studentSemesterRestoreController');
 $router->get('/student/courses/{id}', 'studentCourseController');
-$router->post('/student/courses/{id}/archive', 'studentCourseArchiveController');
 $router->post('/student/courses/{id}/restore', 'studentCourseRestoreController');
 $router->put('/student/courses/{id}/scores', 'studentSaveScoresController');
 

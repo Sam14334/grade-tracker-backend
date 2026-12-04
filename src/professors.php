@@ -118,50 +118,26 @@ function professorArchive(int $professorId): array {
 
 function archiveProfessorSemester(int $professorId, array $input): array {
     $semesterName = archiveSemesterName($input, true);
-    $ids = $input['templateIds'] ?? null;
-    if (!is_array($ids) || count($ids) === 0) {
-        throw new ApiException('Select at least one class to archive.', 422);
+    if (array_key_exists('templateIds', $input)) {
+        throw new ApiException('This action archives the whole semester. Reload the page and try again.', 422);
     }
-
-    $templateIds = [];
-    foreach ($ids as $id) {
-        if (!is_int($id) && !is_string($id)) {
-            throw new ApiException('Class selections must contain unique valid template IDs.', 422);
-        }
-        $parsed = filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if ($parsed === false || isset($templateIds[$parsed])) {
-            throw new ApiException('Class selections must contain unique valid template IDs.', 422);
-        }
-        $templateIds[$parsed] = $parsed;
-    }
-    $templateIds = array_values($templateIds);
-    sort($templateIds, SORT_NUMERIC);
 
     $conn = db();
     try {
         $conn->beginTransaction();
-        $placeholders = implode(', ', array_fill(0, count($templateIds), '?'));
         $stmt = $conn->prepare("
-            SELECT template_id
-            FROM grade_templates
-            WHERE user_id = ? AND template_id IN ({$placeholders})
-            ORDER BY template_id
-            FOR UPDATE
+            SELECT gt.template_id
+            FROM grade_templates gt
+            WHERE gt.user_id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM professor_archived_templates p
+                  WHERE p.template_id = gt.template_id AND p.restored_at IS NULL
+              )
+            ORDER BY gt.template_id
+            FOR UPDATE OF gt
         ");
-        $stmt->execute(array_merge([$professorId], $templateIds));
-        if (count($stmt->fetchAll()) !== count($templateIds)) {
-            throw new ApiException('One or more selected classes were not found in your templates.', 404);
-        }
-
-        $stmt = $conn->prepare("
-            SELECT template_id
-            FROM professor_archived_templates
-            WHERE template_id IN ({$placeholders}) AND restored_at IS NULL
-        ");
-        $stmt->execute($templateIds);
-        if ($stmt->fetchAll()) {
-            throw new ApiException('All selected classes must be active before archiving the term.', 409);
-        }
+        $stmt->execute([$professorId]);
+        $templateIds = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
         $standingById = array_column(professorStandings($professorId)['courses'], null, 'id');
         $archives = [];
@@ -171,9 +147,7 @@ function archiveProfessorSemester(int $professorId, array $input): array {
             RETURNING archive_id, archived_at
         ");
         foreach ($templateIds as $templateId) {
-            if (!isset($standingById[$templateId])) {
-                throw new RuntimeException('An active class was missing from the professor standings.');
-            }
+            if (!isset($standingById[$templateId])) continue;
             $snapshot = json_encode(
                 ['course' => $standingById[$templateId]],
                 JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE
@@ -183,11 +157,12 @@ function archiveProfessorSemester(int $professorId, array $input): array {
             $archive = $insert->fetch();
             $archives[] = [
                 'archiveId' => (int)$archive['archive_id'],
-                'templateId' => $templateId,
+                'templateId' => (int)$templateId,
                 'semesterName' => $semesterName,
                 'archivedAt' => $archive['archived_at'],
             ];
         }
+        if (!$archives) throw new ApiException('There are no active classes to archive.', 409);
         $conn->commit();
     } catch (Throwable $e) {
         if ($conn->inTransaction()) $conn->rollBack();
