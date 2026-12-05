@@ -87,8 +87,17 @@ function enrollmentUpdateTarget(PDO $conn, int $enrollmentId, int $userId, float
 }
 
 function scoreDeleteForEnrollment(PDO $conn, int $enrollmentId, int $userId): void {
+    $editable = [];
+    foreach (componentTables() as $period => $table) {
+        $column = $period === 'midterms' ? 'midterm_component_id' : 'final_component_id';
+        $editable[] = componentColumnAvailable($conn, $table, 'is_professor_managed')
+            ? "{$column} IN (SELECT id FROM {$table} WHERE is_professor_managed = FALSE)"
+            : "{$column} IS NOT NULL";
+    }
+    $periods = implode(' OR ', $editable);
     $stmt = $conn->prepare("DELETE FROM student_component_scores WHERE enrollment_id = ?
-        AND enrollment_id IN (SELECT enrollment_id FROM enrolled_courses WHERE user_id = ?)");
+        AND enrollment_id IN (SELECT enrollment_id FROM enrolled_courses WHERE user_id = ?)
+        AND ({$periods})");
     $stmt->execute([$enrollmentId, $userId]);
 }
 
@@ -97,12 +106,13 @@ function scoreInsertStatement(PDO $conn, string $period): PDOStatement {
     $tables = componentTables();
     $column = $columns[$period];
     $table = $tables[$period];
+    $editable = componentColumnAvailable($conn, $table, 'is_professor_managed') ? "AND tc.is_professor_managed = FALSE" : "";
 
     return $conn->prepare("INSERT INTO student_component_scores
         (enrollment_id, {$column}, assessment_title, raw_score, total_items)
         SELECT ec.enrollment_id, tc.id, ?, ?, ? FROM enrolled_courses ec
         JOIN {$table} tc ON tc.template_id = ec.template_id
-        WHERE ec.enrollment_id = ? AND ec.user_id = ? AND ec.is_archived = FALSE AND tc.id = ?");
+        WHERE ec.enrollment_id = ? AND ec.user_id = ? AND ec.is_archived = FALSE AND tc.id = ? {$editable}");
 }
 
 //student core logic
@@ -231,70 +241,6 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
         throw new ApiException('This course term has been archived by the professor and no longer accepts score changes.', 409);
     }
 
-    $components = loadTemplateComponents($conn, (int)$course['template_id']);
-    $componentIds = array_column($components, 'id');
-    $componentsById = array_column($components, null, 'id');
-    $postedEntries = $input['entries'] ?? null;
-
-    if (!is_array($postedEntries) || !$components) {
-        throw new ApiException('The form was incomplete. Please reload and try again.', 422);
-    }
-
-    $errors = [];
-    foreach (array_keys($postedEntries) as $id) {
-        if (!in_array((string)$id, $componentIds, true)) {
-            $errors[] = 'An entry does not belong to this course.';
-        }
-    }
-
-    $newScores = [];
-    foreach ($components as $component) {
-        $componentId = $component['id'];
-        $rows = $postedEntries[$componentId] ?? null;
-        if (!is_array($rows) || count($rows) === 0) {
-            $errors[] = 'Each component must have at least one entry row.';
-            continue;
-        }
-
-        foreach (array_values($rows) as $index => $row) {
-            if (!is_array($row) ||
-                !is_scalar($row['raw_score'] ?? null) ||
-                !is_scalar($row['total_items'] ?? null) ||
-                !is_scalar($row['assessment_title'] ?? null)) {
-                $errors[] = 'An entry has invalid fields.';
-                continue;
-            }
-
-            $title = trim((string)$row['assessment_title']);
-            if ($title === '') $title = 'Entry ' . ($index + 1);
-            $raw = trim((string)$row['raw_score']);
-            $max = trim((string)$row['total_items']);
-
-            // A completely blank score row is a placeholder, not a zero.
-            if ($raw === '' && $max === '') continue;
-
-            $validMax = filter_var($max, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 2147483647]]);
-            $titleLength = preg_match_all('/./us', $title);
-            if ($titleLength === false || $titleLength > 100 || !preg_match('/^\d{1,7}(?:\.\d{1,2})?$/D', $raw) ||
-                $validMax === false || (float)$raw > $validMax) {
-                $errors[] = $component['name'] . ': use a score from 0 to the maximum (up to two decimal places), a positive whole-number maximum, and an entry name of at most 100 characters.';
-                continue;
-            }
-
-            $newScores[] = [
-                'component_id' => $componentId,
-                'assessment_title' => $title,
-                'raw_score' => $raw,
-                'total_items' => $max,
-            ];
-        }
-    }
-
-    if ($errors) {
-        $errors = array_values(array_unique($errors));
-        throw new ApiException($errors[0], 422, ['errors' => $errors]);
-    }
-
     try {
         $conn->beginTransaction();
         $stmt = $conn->prepare("
@@ -313,6 +259,71 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
         if (enrollmentIsProfessorArchived($conn, (int)$course['template_id'])) {
             throw new ApiException('This course term has been archived by the professor and no longer accepts score changes.', 409);
         }
+        $components = loadTemplateComponents($conn, (int)$course['template_id']);
+        $componentIds = array_column($components, 'id');
+        $componentsById = array_column($components, null, 'id');
+        $postedEntries = $input['entries'] ?? null;
+
+        if (!is_array($postedEntries) || !$components) {
+            throw new ApiException('The form was incomplete. Please reload and try again.', 422);
+        }
+
+        $errors = [];
+        foreach (array_keys($postedEntries) as $id) {
+            if (!in_array((string)$id, $componentIds, true)) {
+                $errors[] = 'An entry does not belong to this course.';
+            }
+        }
+
+        $newScores = [];
+        foreach ($components as $component) {
+            if ($component['is_professor_managed']) continue;
+            $componentId = $component['id'];
+            $rows = $postedEntries[$componentId] ?? null;
+            if (!is_array($rows) || count($rows) === 0) {
+                $errors[] = 'Each component must have at least one entry row.';
+                continue;
+            }
+
+            foreach (array_values($rows) as $index => $row) {
+                if (!is_array($row) ||
+                    !is_scalar($row['raw_score'] ?? null) ||
+                    !is_scalar($row['total_items'] ?? null) ||
+                    !is_scalar($row['assessment_title'] ?? null)) {
+                    $errors[] = 'An entry has invalid fields.';
+                    continue;
+                }
+
+                $title = trim((string)$row['assessment_title']);
+                if ($title === '') $title = 'Entry ' . ($index + 1);
+                $raw = trim((string)$row['raw_score']);
+                $max = trim((string)$row['total_items']);
+
+                // A completely blank score row is a placeholder, not a zero.
+                if ($raw === '' && $max === '') continue;
+
+                $validMax = filter_var($max, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 2147483647]]);
+                $titleLength = preg_match_all('/./us', $title);
+                if ($titleLength === false || $titleLength > 100 || !preg_match('/^\d{1,7}(?:\.\d{1,2})?$/D', $raw) ||
+                    $validMax === false || (float)$raw > $validMax) {
+                    $errors[] = $component['name'] . ': use a score from 0 to the maximum (up to two decimal places), a positive whole-number maximum, and an entry name of at most 100 characters.';
+                    continue;
+                }
+
+                $newScores[] = [
+                    'component_id' => $componentId,
+                    'assessment_title' => $title,
+                    'raw_score' => $raw,
+                    'total_items' => $max,
+                ];
+            }
+        }
+
+        if ($errors) {
+            $errors = array_values(array_unique($errors));
+            throw new ApiException($errors[0], 422, ['errors' => $errors]);
+        }
+
         scoreDeleteForEnrollment($conn, $enrollmentId, $userId);
 
         $insertStatements = [];

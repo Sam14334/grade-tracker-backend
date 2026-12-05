@@ -23,6 +23,8 @@ $router->delete('/templates/{id}', 'templateDeleteController');
 
 // Professor class standings
 $router->get('/professor/standings', 'professorStandingsController');
+$router->get('/professor/attendance/roster', 'professorAttendanceRosterController');
+$router->post('/professor/attendance/import', 'professorAttendanceImportController');
 $router->get('/professor/archive', 'professorArchiveController');
 $router->post('/professor/semesters/archive', 'professorSemesterArchiveController');
 $router->post('/professor/semesters/restore', 'professorSemesterRestoreController');

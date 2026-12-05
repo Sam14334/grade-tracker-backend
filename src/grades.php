@@ -135,6 +135,8 @@ function summarizeComponentPerformance(array $components, array $scores): array 
             'name' => $component['name'],
             'weight' => (int)$component['weight'],
             'is_exam' => (bool)$component['is_exam'],
+            'is_attendance' => (bool)($component['is_attendance'] ?? false),
+            'is_professor_managed' => (bool)($component['is_professor_managed'] ?? false),
             'percentage' => $total['max'] > 0 ? $total['score'] / $total['max'] * 100 : null,
             'score' => $total['score'],
             'max' => $total['max'],
@@ -151,10 +153,45 @@ function summarizeComponentPerformance(array $components, array $scores): array 
 }
 
 // db queries
+function componentColumnAvailable(PDO $conn, string $table, string $column): bool {
+    static $cache;
+    $cache ??= new WeakMap();
+    $columns = $cache[$conn] ?? [];
+    $key = $table . ':' . $column;
+    if (!array_key_exists($key, $columns)) {
+        $stmt = $conn->prepare("
+            SELECT EXISTS (
+                SELECT 1 FROM pg_attribute
+                WHERE attrelid = to_regclass(?) AND attname = ? AND NOT attisdropped
+            )
+        ");
+        $stmt->execute([$table, $column]);
+        $columns[$key] = filter_var($stmt->fetchColumn(), FILTER_VALIDATE_BOOLEAN);
+        $cache[$conn] = $columns;
+    }
+    return $columns[$key];
+}
+
+function hasProfessorManagedColumn(PDO $conn): bool {
+    foreach (componentTables() as $table) {
+        if (!componentColumnAvailable($conn, $table, 'is_professor_managed')) return false;
+    }
+    return true;
+}
+
+function hasAttendanceColumn(PDO $conn): bool {
+    foreach (componentTables() as $table) {
+        if (!componentColumnAvailable($conn, $table, 'is_attendance')) return false;
+    }
+    return true;
+}
+
 function loadTemplateComponents(PDO $conn, int $templateId): array {
     $components = [];
     foreach (componentTables() as $period => $table) {
-        $stmt = $conn->prepare("SELECT id, component_name, weight, is_exam FROM {$table} WHERE template_id = ? ORDER BY id");
+        $attendance = componentColumnAvailable($conn, $table, 'is_attendance') ? 'is_attendance' : 'FALSE AS is_attendance';
+        $managed = componentColumnAvailable($conn, $table, 'is_professor_managed') ? 'is_professor_managed' : 'FALSE AS is_professor_managed';
+        $stmt = $conn->prepare("SELECT id, component_name, weight, is_exam, {$attendance}, {$managed} FROM {$table} WHERE template_id = ? ORDER BY id");
         $stmt->execute([$templateId]);
         while ($row = $stmt->fetch()) {
             $components[] = [
@@ -164,6 +201,8 @@ function loadTemplateComponents(PDO $conn, int $templateId): array {
                 'name' => $row['component_name'],
                 'weight' => (int)$row['weight'],
                 'is_exam' => filter_var($row['is_exam'], FILTER_VALIDATE_BOOLEAN),
+                'is_attendance' => filter_var($row['is_attendance'], FILTER_VALIDATE_BOOLEAN),
+                'is_professor_managed' => filter_var($row['is_professor_managed'], FILTER_VALIDATE_BOOLEAN),
             ];
         }
     }

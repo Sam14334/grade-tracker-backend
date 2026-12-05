@@ -238,3 +238,160 @@ function professorSemesterRestoreController(): void {
     requireCsrf($data);
     jsonSuccess(restoreProfessorSemester($user['userId'], $data));
 }
+
+function professorAttendanceTarget(array $input): array {
+    $period = $input['period'] ?? null;
+    $templateId = filter_var($input['templateId'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $componentId = filter_var($input['componentId'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    if (!is_string($period) || !isset(componentTables()[$period]) || $templateId === false || $componentId === false) {
+        throw new ApiException('Choose a course, grading period, and attendance component.', 422);
+    }
+    return [$templateId, $period, $componentId];
+}
+
+function professorAttendanceComponent(PDO $conn, int $professorId, int $templateId, string $period, int $componentId): array {
+    $template = templateFindOwned($conn, $templateId, $professorId);
+    if (!$template) throw new ApiException('Active class not found.', 404);
+    if (!hasAttendanceColumn($conn)) throw new ApiException('Apply the attendance database migration to use live rosters.', 409);
+
+    foreach (loadTemplateComponents($conn, $templateId) as $component) {
+        if ($component['period'] !== $period || $component['database_id'] !== $componentId) continue;
+        if (!$component['is_attendance']) break;
+        return [
+            'course' => ['id' => $templateId, 'code' => $template['course_code'], 'title' => $template['course_title']],
+            'component' => $component,
+        ];
+    }
+    throw new ApiException('Choose a component marked Attendance for this grading period.', 422);
+}
+
+function professorAttendanceRoster(int $professorId, array $input): array {
+    [$templateId, $period, $componentId] = professorAttendanceTarget($input);
+    $conn = db();
+    $target = professorAttendanceComponent($conn, $professorId, $templateId, $period, $componentId);
+    $column = $period === 'midterms' ? 'midterm_component_id' : 'final_component_id';
+    $stmt = $conn->prepare("
+        SELECT ec.enrollment_id, u.email, u.full_name, totals.score, totals.maximum
+        FROM enrolled_courses ec
+        JOIN users u ON u.user_id = ec.user_id
+        LEFT JOIN LATERAL (
+            SELECT SUM(raw_score) AS score, SUM(total_items) AS maximum
+            FROM student_component_scores
+            WHERE enrollment_id = ec.enrollment_id AND {$column} = ?
+        ) totals ON TRUE
+        WHERE ec.template_id = ? AND ec.is_archived = FALSE AND ec.user_id <> ? AND u.role_id <> 2
+        ORDER BY u.full_name, u.email, ec.enrollment_id
+    ");
+    $stmt->execute([$componentId, $templateId, $professorId]);
+    $students = [];
+    foreach ($stmt as $row) {
+        $students[] = [
+            'enrollmentId' => (int)$row['enrollment_id'],
+            'email' => $row['email'],
+            'name' => $row['full_name'] ?: $row['email'],
+            'currentScore' => $row['score'] === null ? null : (float)$row['score'],
+            'currentMax' => $row['maximum'] === null ? null : (int)$row['maximum'],
+        ];
+    }
+    return $target + ['students' => $students, 'canImport' => hasProfessorManagedColumn($conn)];
+}
+
+function professorAttendanceRows(mixed $input): array {
+    if (!is_array($input) || !$input || count($input) > 500) {
+        throw new ApiException('Import between 1 and 500 attendance rows at a time.', 422);
+    }
+    $rows = [];
+    foreach ($input as $row) {
+        $email = is_string($row['email'] ?? null) ? strtolower(trim($row['email'])) : '';
+        $score = $row['rawScore'] ?? null;
+        $total = $row['totalItems'] ?? null;
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || isset($rows[$email])) {
+            throw new ApiException('Attendance rows require unique, valid student emails.', 422);
+        }
+        if (!is_string($score) || !preg_match('/^\d{1,7}(?:\.\d{1,2})?$/D', $score) ||
+            !is_int($total) || $total < 1 || $total > 2147483647 || (float)$score > $total) {
+            throw new ApiException('Use a score from zero to the positive whole-number session total, with at most two decimal places.', 422);
+        }
+        $rows[$email] = ['score' => $score, 'total' => $total];
+    }
+    return $rows;
+}
+
+function importProfessorAttendance(int $professorId, array $input): array {
+    [$templateId, $period, $componentId] = professorAttendanceTarget($input);
+    $rows = professorAttendanceRows($input['rows'] ?? null);
+    $conn = db();
+    if (!hasAttendanceColumn($conn) || !hasProfessorManagedColumn($conn)) {
+        throw new ApiException('Apply the attendance database migration before importing scores.', 409);
+    }
+
+    try {
+        $conn->beginTransaction();
+        $placeholders = implode(', ', array_fill(0, count($rows), '?'));
+        // Keep the same enrollment-before-template lock order as student score saves.
+        $stmt = $conn->prepare("
+            SELECT ec.enrollment_id, LOWER(BTRIM(u.email)) AS email
+            FROM enrolled_courses ec
+            JOIN grade_templates gt ON gt.template_id = ec.template_id
+            JOIN users u ON u.user_id = ec.user_id
+            WHERE ec.template_id = ? AND gt.user_id = ? AND ec.user_id <> ? AND u.role_id <> 2
+              AND ec.is_archived = FALSE AND LOWER(BTRIM(u.email)) IN ({$placeholders})
+            ORDER BY ec.enrollment_id FOR UPDATE OF ec
+        ");
+        $stmt->execute([$templateId, $professorId, $professorId, ...array_keys($rows)]);
+        $matched = [];
+        foreach ($stmt as $student) {
+            if (isset($matched[$student['email']])) {
+                throw new ApiException('More than one enrollment matches a submitted email.', 409);
+            }
+            $matched[$student['email']] = (int)$student['enrollment_id'];
+        }
+        if (!templateLockOwned($conn, $templateId, $professorId)) throw new ApiException('Active class not found.', 404);
+        professorAttendanceComponent($conn, $professorId, $templateId, $period, $componentId);
+
+        $column = $period === 'midterms' ? 'midterm_component_id' : 'final_component_id';
+        $delete = $conn->prepare("DELETE FROM student_component_scores WHERE enrollment_id = ? AND {$column} = ?");
+        $insert = $conn->prepare("
+            INSERT INTO student_component_scores (enrollment_id, {$column}, assessment_title, raw_score, total_items)
+            VALUES (?, ?, 'Attendance', ?, ?)
+        ");
+        $updated = 0;
+        foreach ($matched as $email => $enrollmentId) {
+            $delete->execute([$enrollmentId, $componentId]);
+            if ($delete->rowCount() > 0) $updated++;
+            $insert->execute([$enrollmentId, $componentId, $rows[$email]['score'], $rows[$email]['total']]);
+        }
+        if ($matched) {
+            $table = componentTables()[$period];
+            $stmt = $conn->prepare("UPDATE {$table} SET is_professor_managed = TRUE WHERE template_id = ? AND id = ?");
+            $stmt->execute([$templateId, $componentId]);
+        }
+
+        $conn->commit();
+    } catch (Throwable $error) {
+        if ($conn->inTransaction()) $conn->rollBack();
+        if ($error instanceof ApiException) throw $error;
+        error_log('Attendance import failed: ' . $error->getMessage());
+        throw new ApiException('Could not import attendance. No scores were changed.', 500);
+    }
+
+    return [
+        'importedCount' => count($matched),
+        'updatedCount' => $updated,
+        'unmatchedEmails' => array_values(array_diff(array_keys($rows), array_keys($matched))),
+    ];
+}
+
+function professorAttendanceRosterController(): void {
+    $user = requireProfessor();
+    session_write_close();
+    jsonSuccess(professorAttendanceRoster($user['userId'], $_GET));
+}
+
+function professorAttendanceImportController(): void {
+    $user = requireProfessor();
+    $input = requestData();
+    requireCsrf($input);
+    session_write_close();
+    jsonSuccess(importProfessorAttendance($user['userId'], $input));
+}
