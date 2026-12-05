@@ -86,13 +86,20 @@ function enrollmentUpdateTarget(PDO $conn, int $enrollmentId, int $userId, float
     return $stmt->rowCount() === 1;
 }
 
+function studentEditableComponentPredicate(PDO $conn, string $table): string {
+    $conditions = [];
+    foreach (['is_attendance', 'is_professor_managed'] as $flag) {
+        if (componentColumnAvailable($conn, $table, $flag)) $conditions[] = "tc.{$flag} = FALSE";
+    }
+    return $conditions ? implode(' AND ', $conditions) : 'TRUE';
+}
+
 function scoreDeleteForEnrollment(PDO $conn, int $enrollmentId, int $userId): void {
     $editable = [];
     foreach (componentTables() as $period => $table) {
         $column = $period === 'midterms' ? 'midterm_component_id' : 'final_component_id';
-        $editable[] = componentColumnAvailable($conn, $table, 'is_professor_managed')
-            ? "{$column} IN (SELECT id FROM {$table} WHERE is_professor_managed = FALSE)"
-            : "{$column} IS NOT NULL";
+        $predicate = studentEditableComponentPredicate($conn, $table);
+        $editable[] = "{$column} IN (SELECT tc.id FROM {$table} tc WHERE {$predicate})";
     }
     $periods = implode(' OR ', $editable);
     $stmt = $conn->prepare("DELETE FROM student_component_scores WHERE enrollment_id = ?
@@ -106,13 +113,13 @@ function scoreInsertStatement(PDO $conn, string $period): PDOStatement {
     $tables = componentTables();
     $column = $columns[$period];
     $table = $tables[$period];
-    $editable = componentColumnAvailable($conn, $table, 'is_professor_managed') ? "AND tc.is_professor_managed = FALSE" : "";
+    $editable = studentEditableComponentPredicate($conn, $table);
 
     return $conn->prepare("INSERT INTO student_component_scores
         (enrollment_id, {$column}, assessment_title, raw_score, total_items)
         SELECT ec.enrollment_id, tc.id, ?, ?, ? FROM enrolled_courses ec
         JOIN {$table} tc ON tc.template_id = ec.template_id
-        WHERE ec.enrollment_id = ? AND ec.user_id = ? AND ec.is_archived = FALSE AND tc.id = ? {$editable}");
+        WHERE ec.enrollment_id = ? AND ec.user_id = ? AND ec.is_archived = FALSE AND tc.id = ? AND ({$editable})");
 }
 
 //student core logic
@@ -277,7 +284,7 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
 
         $newScores = [];
         foreach ($components as $component) {
-            if ($component['is_professor_managed']) continue;
+            if ($component['is_attendance'] || $component['is_professor_managed']) continue;
             $componentId = $component['id'];
             $rows = $postedEntries[$componentId] ?? null;
             if (!is_array($rows) || count($rows) === 0) {

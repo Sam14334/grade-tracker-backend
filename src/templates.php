@@ -313,9 +313,13 @@ function templateSave(array $input, ?int $templateId, int $userId): array {
 
             if ($isEditing) templateClearExams($conn, $table, $templateId);
 
+            $attendanceCount = 0;
             foreach ($form['components'][$period] as $component) {
                 $weight = (int)$component['weight'];
                 $flags = templateComponentFlags($conn, $table, $component, $previousComponents[$period . '_' . $component['id']] ?? []);
+                if (($flags['is_attendance'] ?? 'false') === 'true' && ++$attendanceCount > 1) {
+                    throw new ApiException(gradingPeriods()[$period] . ' can have only one Attendance component.', 422);
+                }
                 if ($component['id'] !== '') {
                     templateUpdateComponent($conn, $table, (int)$component['id'], $templateId, $component['name'], $weight, $component['is_exam'], $flags);
                 } else {
