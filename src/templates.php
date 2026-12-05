@@ -128,6 +128,29 @@ function templateFindOwned(PDO $conn, int $templateId, int $userId): ?array {
     return $row ?: null;
 }
 
+function templateEnrollmentCounts(PDO $conn, int $userId, ?int $templateId = null): array {
+    $sql = '
+        SELECT ec.template_id, COUNT(*) AS enrollment_count
+        FROM enrolled_courses ec
+        JOIN grade_templates gt ON gt.template_id = ec.template_id
+        JOIN users u ON u.user_id = ec.user_id
+        WHERE gt.user_id = ? AND ec.user_id <> gt.user_id AND u.role_id <> 2
+          AND ec.is_archived = FALSE
+          AND NOT EXISTS (
+              SELECT 1 FROM professor_archived_templates a
+              WHERE a.template_id = gt.template_id AND a.restored_at IS NULL
+          )
+    ';
+    $params = [$userId];
+    if ($templateId !== null) {
+        $sql .= ' AND ec.template_id = ?';
+        $params[] = $templateId;
+    }
+    $stmt = $conn->prepare($sql . ' GROUP BY ec.template_id');
+    $stmt->execute($params);
+    return array_map('intval', $stmt->fetchAll(PDO::FETCH_KEY_PAIR));
+}
+
 function templateFindByClassCode(PDO $conn, string $classCode): ?array {
     $stmt = $conn->prepare("
         SELECT template_id, course_code, course_title
@@ -330,6 +353,7 @@ function templateSave(array $input, ?int $templateId, int $userId): array {
 
         if (!$isEditing) templateEnrollOwner($conn, $userId, $templateId);
 
+        $detail = templateDetailPayload($conn, $templateId, $userId);
         $conn->commit();
     } catch (Throwable $e) {
         if ($conn->inTransaction()) $conn->rollBack();
@@ -339,50 +363,51 @@ function templateSave(array $input, ?int $templateId, int $userId): array {
         throw new ApiException('Could not save the template. Your changes have not been applied. Please try again.', 500);
     }
 
-    return ['templateId' => $templateId, 'classCode' => $classCode];
+    return ['templateId' => $templateId, 'classCode' => $classCode] + $detail;
 }
 
-// router handler
+function templatePayload(PDO $conn, array $row, int $enrollmentCount): array {
+    return [
+        'id' => (int)$row['template_id'],
+        'code' => $row['course_code'],
+        'title' => $row['course_title'],
+        'classCode' => $row['class_code'],
+        'units' => (float)$row['course_unit'],
+        'components' => loadTemplateComponents($conn, (int)$row['template_id']),
+        'enrollmentCount' => $enrollmentCount,
+    ];
+}
+
+function templateDetailPayload(PDO $conn, int $templateId, int $userId): array {
+    $row = templateFindOwned($conn, $templateId, $userId);
+    if (!$row) throw new ApiException('Template not found in your published courses.', 404);
+
+    $lockedComponents = [];
+    foreach (array_keys(gradingPeriods()) as $period) {
+        $lockedComponents[$period] = loadUsedTemplateComponentIds($conn, $templateId, $period);
+    }
+    $counts = templateEnrollmentCounts($conn, $userId, $templateId);
+
+    return [
+        'template' => templatePayload($conn, $row, $counts[$templateId] ?? 0),
+        'lockedComponents' => $lockedComponents,
+    ];
+}
+
 function templateListController(): void {
     $user = requireProfessor();
     $conn = db();
+    $counts = templateEnrollmentCounts($conn, $user['userId']);
     $templates = [];
     foreach (templateListByUser($conn, $user['userId']) as $row) {
-        $templates[] = [
-            'id' => (int)$row['template_id'],
-            'code' => $row['course_code'],
-            'title' => $row['course_title'],
-            'classCode' => $row['class_code'],
-            'units' => (float)$row['course_unit'],
-            'components' => loadTemplateComponents($conn, (int)$row['template_id']),
-        ];
+        $templates[] = templatePayload($conn, $row, $counts[$row['template_id']] ?? 0);
     }
     jsonSuccess(['templates' => $templates]);
 }
 
 function templateShowController(array $params): void {
     $user = requireProfessor();
-    $conn = db();
-    $templateId = (int)$params['id'];
-    $row = templateFindOwned($conn, $templateId, $user['userId']);
-    if (!$row) throw new ApiException('Template not found in your published courses.', 404);
-
-    $lockedComponents = [];
-    foreach (componentTables() as $period => $table) {
-        $lockedComponents[$period] = loadUsedTemplateComponentIds($conn, $templateId, $period);
-    }
-
-    jsonSuccess([
-        'template' => [
-            'id' => (int)$row['template_id'],
-            'code' => $row['course_code'],
-            'title' => $row['course_title'],
-            'classCode' => $row['class_code'],
-            'units' => (float)$row['course_unit'],
-            'components' => loadTemplateComponents($conn, $templateId),
-        ],
-        'lockedComponents' => $lockedComponents,
-    ]);
+    jsonSuccess(templateDetailPayload(db(), (int)$params['id'], $user['userId']));
 }
 
 function templateCreateController(): void {

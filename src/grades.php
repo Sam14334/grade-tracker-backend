@@ -239,3 +239,29 @@ function loadEnrollmentScores(PDO $conn, int $enrollmentId, int $templateId): ar
     }
     return $scores;
 }
+
+function loadProfessorStandingScores(PDO $conn, array $enrollmentIds): array {
+    if ($enrollmentIds === []) return [];
+
+    $scores = [];
+    $ids = '{' . implode(',', array_map('intval', $enrollmentIds)) . '}';
+    $columns = ['midterms' => 'midterm_component_id', 'finals' => 'final_component_id'];
+    foreach (componentTables() as $period => $table) {
+        $column = $columns[$period];
+        $stmt = $conn->prepare("
+            SELECT scs.*, tc.id AS period_component_id
+            FROM student_component_scores scs
+            JOIN enrolled_courses ec ON ec.enrollment_id = scs.enrollment_id
+            JOIN {$table} tc ON tc.id = scs.{$column} AND tc.template_id = ec.template_id
+            WHERE scs.enrollment_id = ANY(CAST(? AS integer[]))
+            ORDER BY scs.enrollment_id, scs.score_id
+        ");
+        $stmt->execute([$ids]);
+        while ($row = $stmt->fetch()) {
+            $row['component_id'] = $period . '_' . $row['period_component_id'];
+            $row['period'] = $period;
+            $scores[(int)$row['enrollment_id']][] = $row;
+        }
+    }
+    return $scores;
+}
