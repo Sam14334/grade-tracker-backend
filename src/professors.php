@@ -44,13 +44,16 @@ function professorStandings(int $professorId): array {
         ORDER BY ec.template_id, u.full_name, u.email
     ');
     $enrollmentStmt->execute([$professorId, $professorId]);
+    $enrollments = $enrollmentStmt->fetchAll();
+    $scoresByEnrollment = loadProfessorStandingScores($conn, array_column($enrollments, 'enrollment_id'));
 
-    while ($enrollment = $enrollmentStmt->fetch()) {
+    foreach ($enrollments as $enrollment) {
         $templateId = (int)$enrollment['template_id'];
         if (!isset($standingCourses[$templateId])) continue;
 
+        $enrollmentId = (int)$enrollment['enrollment_id'];
         $components = $standingCourses[$templateId]['components'];
-        $scores = loadEnrollmentScores($conn, (int)$enrollment['enrollment_id'], $templateId);
+        $scores = $scoresByEnrollment[$enrollmentId] ?? [];
         $result = calculateCourseGrade($components, $scores);
 
         $performance = summarizeComponentPerformance($components, $scores);
@@ -60,7 +63,7 @@ function professorStandings(int $professorId): array {
             ? $performance['percentage'] : null;
 
         $standingCourses[$templateId]['students'][] = [
-            'enrollmentId' => (int)$enrollment['enrollment_id'],
+            'enrollmentId' => $enrollmentId,
             'student' => $enrollment['full_name'] ?: $enrollment['email'],
             'email' => $enrollment['email'],
             'percentage' => $currentPercentage,
