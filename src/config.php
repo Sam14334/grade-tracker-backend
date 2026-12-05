@@ -8,7 +8,11 @@ if (is_readable($envFile)) {
         if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) continue;
 
         [$key, $value] = array_map('trim', explode('=', $line, 2));
-        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $key) || getenv($key) !== false || array_key_exists($key, $_ENV)) continue;
+        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $key)) continue;
+        $environmentValue = getenv($key);
+        $existingValue = $_ENV[$key] ?? null;
+        if (($environmentValue !== false && trim($environmentValue) !== '') ||
+            (is_string($existingValue) && trim($existingValue) !== '')) continue;
         if ((str_starts_with($value, '"') && str_ends_with($value, '"')) ||
             (str_starts_with($value, "'") && str_ends_with($value, "'"))) {
             $value = substr($value, 1, -1);

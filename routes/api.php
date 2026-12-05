@@ -23,10 +23,19 @@ $router->delete('/templates/{id}', 'templateDeleteController');
 
 // Professor class standings
 $router->get('/professor/standings', 'professorStandingsController');
+$router->get('/professor/attendance/roster', 'professorAttendanceRosterController');
+$router->post('/professor/attendance/import', 'professorAttendanceImportController');
+$router->get('/professor/archive', 'professorArchiveController');
+$router->post('/professor/semesters/archive', 'professorSemesterArchiveController');
+$router->post('/professor/semesters/restore', 'professorSemesterRestoreController');
 
 // Student dashboard and courses
 $router->get('/student/dashboard', 'studentDashboardController');
+$router->get('/student/archive', 'studentArchiveController');
+$router->post('/student/semesters/archive', 'studentSemesterArchiveController');
+$router->post('/student/semesters/restore', 'studentSemesterRestoreController');
 $router->get('/student/courses/{id}', 'studentCourseController');
+$router->post('/student/courses/{id}/restore', 'studentCourseRestoreController');
 $router->put('/student/courses/{id}/scores', 'studentSaveScoresController');
 
 // Student enrollments and target grades
