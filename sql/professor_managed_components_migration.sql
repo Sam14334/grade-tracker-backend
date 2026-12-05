@@ -1,0 +1,11 @@
+BEGIN;
+
+ALTER TABLE midterms_template_components
+    ADD COLUMN IF NOT EXISTS is_attendance BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS is_professor_managed BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE finals_template_components
+    ADD COLUMN IF NOT EXISTS is_attendance BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS is_professor_managed BOOLEAN NOT NULL DEFAULT FALSE;
+
+COMMIT;

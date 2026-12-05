@@ -18,10 +18,20 @@ function normalizeTemplateComponents(mixed $components): array {
                 'name' => is_scalar($row['name'] ?? null) ? (string)$row['name'] : '',
                 'weight' => is_scalar($row['weight'] ?? null) ? (string)$row['weight'] : '',
                 'is_exam' => !empty($row['is_exam']) ? '1' : '0',
+                'is_attendance' => optionalTemplateFlag($row, 'is_attendance'),
+                'is_professor_managed' => optionalTemplateFlag($row, 'is_professor_managed'),
             ];
         }
     }
     return $normalized;
+}
+
+function optionalTemplateFlag(array $row, string $key): ?bool {
+    if (!array_key_exists($key, $row)) return null;
+    $value = $row[$key];
+    if (in_array($value, [true, 1, '1'], true)) return true;
+    if (in_array($value, [false, 0, '0'], true)) return false;
+    throw new ApiException('Component flags must be true or false.', 422);
 }
 
 function templateFormInput(array $input): array {
@@ -42,6 +52,8 @@ function templateFormInput(array $input): array {
                 'name' => $text(is_array($row) ? ($row['name'] ?? '') : ''),
                 'weight' => $text(is_array($row) ? ($row['weight'] ?? '') : ''),
                 'is_exam' => is_array($row) && ($row['is_exam'] ?? '') === '1',
+                'is_attendance' => is_array($row) ? ($row['is_attendance'] ?? null) : null,
+                'is_professor_managed' => is_array($row) ? ($row['is_professor_managed'] ?? null) : null,
                 'invalid' => !is_array($row) || (isset($row['id']) && !is_string($row['id'])),
             ];
         }
@@ -198,14 +210,33 @@ function templateClearExams(PDO $conn, string $table, int $templateId): void {
     $stmt->execute([$templateId]);
 }
 
-function templateInsertComponent(PDO $conn, string $table, int $templateId, string $name, int $weight, bool $isExam): void {
-    $stmt = $conn->prepare("INSERT INTO {$table} (template_id, component_name, weight, is_exam) VALUES (?, ?, ?, ?)");
-    $stmt->execute([$templateId, $name, $weight, $isExam ? 'true' : 'false']);
+function templateInsertComponent(PDO $conn, string $table, int $templateId, string $name, int $weight, bool $isExam, array $flags): void {
+    $fields = ['template_id' => $templateId, 'component_name' => $name, 'weight' => $weight, 'is_exam' => $isExam ? 'true' : 'false'] + $flags;
+    $columnList = implode(', ', array_keys($fields));
+    $placeholders = implode(', ', array_fill(0, count($fields), '?'));
+    $stmt = $conn->prepare("INSERT INTO {$table} ({$columnList}) VALUES ({$placeholders})");
+    $stmt->execute(array_values($fields));
 }
 
-function templateUpdateComponent(PDO $conn, string $table, int $componentId, int $templateId, string $name, int $weight, bool $isExam): void {
-    $stmt = $conn->prepare("UPDATE {$table} SET component_name = ?, weight = ?, is_exam = ? WHERE id = ? AND template_id = ?");
-    $stmt->execute([$name, $weight, $isExam ? 'true' : 'false', $componentId, $templateId]);
+function templateUpdateComponent(PDO $conn, string $table, int $componentId, int $templateId, string $name, int $weight, bool $isExam, array $flags): void {
+    $fields = ['component_name' => $name, 'weight' => $weight, 'is_exam' => $isExam ? 'true' : 'false'] + $flags;
+    $assignments = implode(', ', array_map(fn(string $name): string => "{$name} = ?", array_keys($fields)));
+    $stmt = $conn->prepare("UPDATE {$table} SET {$assignments} WHERE id = ? AND template_id = ?");
+    $stmt->execute([...array_values($fields), $componentId, $templateId]);
+}
+
+function templateComponentFlags(PDO $conn, string $table, array $component, array $previous): array {
+    $attendance = $component['is_attendance'] ?? $previous['is_attendance'] ?? false;
+    $managed = $component['is_professor_managed'] ?? $previous['is_professor_managed'] ?? false;
+    if ($attendance && $component['is_exam']) {
+        throw new ApiException('A grading component cannot be both Attendance and Exam.', 422);
+    }
+    $flags = [];
+    foreach (['is_attendance' => $attendance, 'is_professor_managed' => $managed] as $column => $value) {
+        if (componentColumnAvailable($conn, $table, $column)) $flags[$column] = $value ? 'true' : 'false';
+        elseif ($value) throw new ApiException('Apply the attendance database migration before setting component flags.', 409);
+    }
+    return $flags;
 }
 
 function templateDeleteComponent(PDO $conn, string $table, int $componentId, int $templateId): void {
@@ -254,6 +285,7 @@ function templateSave(array $input, ?int $templateId, int $userId): array {
             $templateId = $createdId;
         }
 
+        $previousComponents = $isEditing ? array_column(loadTemplateComponents($conn, $templateId), null, 'id') : [];
         foreach (componentTables() as $period => $table) {
             $existing = [];
             if ($isEditing) {
@@ -281,12 +313,17 @@ function templateSave(array $input, ?int $templateId, int $userId): array {
 
             if ($isEditing) templateClearExams($conn, $table, $templateId);
 
+            $attendanceCount = 0;
             foreach ($form['components'][$period] as $component) {
                 $weight = (int)$component['weight'];
+                $flags = templateComponentFlags($conn, $table, $component, $previousComponents[$period . '_' . $component['id']] ?? []);
+                if (($flags['is_attendance'] ?? 'false') === 'true' && ++$attendanceCount > 1) {
+                    throw new ApiException(gradingPeriods()[$period] . ' can have only one Attendance component.', 422);
+                }
                 if ($component['id'] !== '') {
-                    templateUpdateComponent($conn, $table, (int)$component['id'], $templateId, $component['name'], $weight, $component['is_exam']);
+                    templateUpdateComponent($conn, $table, (int)$component['id'], $templateId, $component['name'], $weight, $component['is_exam'], $flags);
                 } else {
-                    templateInsertComponent($conn, $table, $templateId, $component['name'], $weight, $component['is_exam']);
+                    templateInsertComponent($conn, $table, $templateId, $component['name'], $weight, $component['is_exam'], $flags);
                 }
             }
         }

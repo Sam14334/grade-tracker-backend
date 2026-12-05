@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS midterms_template_components (
     template_id INT NOT NULL REFERENCES grade_templates(template_id) ON DELETE CASCADE,
     component_name VARCHAR(100) NOT NULL,
     weight INT NOT NULL DEFAULT 0 CHECK (weight BETWEEN 0 AND 100),
-    is_exam BOOLEAN NOT NULL DEFAULT FALSE
+    is_exam BOOLEAN NOT NULL DEFAULT FALSE,
+    is_attendance BOOLEAN NOT NULL DEFAULT FALSE,
+    is_professor_managed BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx_midterms_components_template ON midterms_template_components(template_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_midterms_one_exam ON midterms_template_components(template_id) WHERE is_exam;
@@ -69,7 +71,9 @@ CREATE TABLE IF NOT EXISTS finals_template_components (
     template_id INT NOT NULL REFERENCES grade_templates(template_id) ON DELETE CASCADE,
     component_name VARCHAR(100) NOT NULL,
     weight INT NOT NULL DEFAULT 0 CHECK (weight BETWEEN 0 AND 100),
-    is_exam BOOLEAN NOT NULL DEFAULT FALSE
+    is_exam BOOLEAN NOT NULL DEFAULT FALSE,
+    is_attendance BOOLEAN NOT NULL DEFAULT FALSE,
+    is_professor_managed BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx_finals_components_template ON finals_template_components(template_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finals_one_exam ON finals_template_components(template_id) WHERE is_exam;
