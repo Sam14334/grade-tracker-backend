@@ -30,13 +30,13 @@ function professorStandings(int $professorId): array {
         ];
     }
 
+    // A student's personal archive leaves their enrollment and scores in the professor's class.
     $enrollmentStmt = $conn->prepare('
         SELECT ec.enrollment_id, ec.template_id, u.full_name, u.email
         FROM enrolled_courses ec
         JOIN grade_templates gt ON gt.template_id = ec.template_id
         JOIN users u ON u.user_id = ec.user_id
         WHERE gt.user_id = ? AND ec.user_id <> ? AND u.role_id <> 2
-          AND ec.is_archived = FALSE
           AND NOT EXISTS (
               SELECT 1 FROM professor_archived_templates a
               WHERE a.template_id = gt.template_id AND a.restored_at IS NULL
