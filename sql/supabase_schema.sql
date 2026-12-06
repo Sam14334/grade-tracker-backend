@@ -9,9 +9,8 @@ CREATE TABLE IF NOT EXISTS roles (
     role_name VARCHAR(64) NOT NULL
 );
 
--- Default role mappings
-INSERT INTO roles (role_id, role_name) VALUES 
-    (1, 'Student'),
+-- Role mappings verified against production.
+INSERT INTO roles (role_id, role_name) VALUES
     (2, 'Professor'),
     (3, 'Student')
 ON CONFLICT (role_id) DO NOTHING;
