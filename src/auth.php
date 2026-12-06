@@ -226,7 +226,7 @@ function authRegisterController(): void {
     otpUpsert($conn, $email, $fullName, $passwordHash, $roleId, $otpCode, otpExpiresAt());
 
     try {
-        sendResendEmail($email, 'Your Grade Tracker Verification Code', otpEmailHtml($fullName, $otpCode));
+        sendResendEmail($email, 'Your GradeSeer Verification Code', otpEmailHtml($fullName, $otpCode));
     } catch (Exception $e) {
         error_log('Resend error: ' . $e->getMessage());
     }
@@ -328,7 +328,7 @@ function authResendOtpController(): void {
     otpUpdateCode($conn, $email, $newOtp, otpExpiresAt(), $newResends);
 
     try {
-        sendResendEmail($email, 'Your New Grade Tracker Verification Code', otpEmailHtml((string)$pending['full_name'], $newOtp));
+        sendResendEmail($email, 'Your New GradeSeer Verification Code', otpEmailHtml((string)$pending['full_name'], $newOtp));
     } catch (Exception $e) {
         error_log('Resend error: ' . $e->getMessage());
         throw new ApiException('Could not send the verification email. Please try again.', 502);
