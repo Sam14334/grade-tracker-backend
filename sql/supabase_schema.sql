@@ -143,6 +143,13 @@ CREATE INDEX IF NOT EXISTS idx_student_component_scores_midterm ON student_compo
 CREATE INDEX IF NOT EXISTS idx_student_component_scores_final ON student_component_scores(final_component_id);
 CREATE INDEX IF NOT EXISTS idx_student_component_scores_enrollment ON student_component_scores(enrollment_id);
 
+CREATE TABLE IF NOT EXISTS missing_grade_reminder_deliveries (
+    user_id INT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    reminder_date DATE NOT NULL,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, reminder_date)
+);
+
 -- The application uses its PHP session to scope queries to the signed-in user.
 ALTER TABLE roles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
@@ -154,6 +161,7 @@ ALTER TABLE enrolled_courses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE archived_semesters ENABLE ROW LEVEL SECURITY;
 ALTER TABLE professor_archived_templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE student_component_scores ENABLE ROW LEVEL SECURITY;
+ALTER TABLE missing_grade_reminder_deliveries ENABLE ROW LEVEL SECURITY;
 
 -- Apply production's object grants on Supabase. Plain local PostgreSQL can use
 -- the database owner. Project-level default privileges are managed by Supabase.
@@ -168,6 +176,7 @@ BEGIN
             public.finals_template_components,
             public.grade_templates,
             public.midterms_template_components,
+            public.missing_grade_reminder_deliveries,
             public.otp_verifications,
             public.professor_archived_templates,
             public.roles,
