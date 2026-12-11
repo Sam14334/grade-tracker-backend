@@ -10,7 +10,9 @@ if (PHP_SAPI !== 'cli') {
 require_once __DIR__ . '/../src/config.php';
 require_once __DIR__ . '/../src/http/exceptions.php';
 require_once __DIR__ . '/../src/database.php';
+require_once __DIR__ . '/../src/grades.php';
 require_once __DIR__ . '/../src/mailer.php';
+require_once __DIR__ . '/../src/students.php';
 
 function missingGradeReminderHtml(string $name, array $courses): string {
     $escape = static fn(string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -36,17 +38,20 @@ function missingGradeReminderHtml(string $name, array $courses): string {
 }
 
 function missingGradeReminderRows(PDO $conn): array {
+    $editableMidterms = studentEditableComponentPredicate($conn, 'midterms_template_components');
+    $editableFinals = studentEditableComponentPredicate($conn, 'finals_template_components');
     $stmt = $conn->query("
         SELECT u.user_id AS student_id, u.email, COALESCE(NULLIF(BTRIM(u.full_name), ''), u.email) AS student_name,
-               gt.template_id, gt.course_code, gt.course_title, 'Midterms' AS period, mc.component_name
+               gt.template_id, gt.course_code, gt.course_title, 'Midterms' AS period, tc.component_name
         FROM enrolled_courses ec
         JOIN users u ON u.user_id = ec.user_id AND u.role_id = 3
         JOIN grade_templates gt ON gt.template_id = ec.template_id
-        JOIN midterms_template_components mc ON mc.template_id = gt.template_id
+        JOIN midterms_template_components tc ON tc.template_id = gt.template_id
         WHERE ec.is_archived = FALSE
+          AND ({$editableMidterms})
           AND NOT EXISTS (
               SELECT 1 FROM student_component_scores sc
-              WHERE sc.enrollment_id = ec.enrollment_id AND sc.midterm_component_id = mc.id
+              WHERE sc.enrollment_id = ec.enrollment_id AND sc.midterm_component_id = tc.id
           )
           AND NOT EXISTS (
               SELECT 1 FROM professor_archived_templates a
@@ -54,21 +59,22 @@ function missingGradeReminderRows(PDO $conn): array {
           )
         UNION ALL
         SELECT u.user_id AS student_id, u.email, COALESCE(NULLIF(BTRIM(u.full_name), ''), u.email) AS student_name,
-               gt.template_id, gt.course_code, gt.course_title, 'Finals' AS period, fc.component_name
+               gt.template_id, gt.course_code, gt.course_title, 'Finals' AS period, tc.component_name
         FROM enrolled_courses ec
         JOIN users u ON u.user_id = ec.user_id AND u.role_id = 3
         JOIN grade_templates gt ON gt.template_id = ec.template_id
-        JOIN finals_template_components fc ON fc.template_id = gt.template_id
+        JOIN finals_template_components tc ON tc.template_id = gt.template_id
         WHERE ec.is_archived = FALSE
+          AND ({$editableFinals})
           AND NOT EXISTS (
               SELECT 1 FROM student_component_scores sc
-              WHERE sc.enrollment_id = ec.enrollment_id AND sc.final_component_id = fc.id
+              WHERE sc.enrollment_id = ec.enrollment_id AND sc.final_component_id = tc.id
           )
           AND NOT EXISTS (
               SELECT 1 FROM professor_archived_templates a
               WHERE a.template_id = gt.template_id AND a.restored_at IS NULL
           )
-        ORDER BY student_id, course_code, period, component_name
+        ORDER BY student_id, course_code, template_id, period, component_name
     ");
 
     return $stmt->fetchAll();
@@ -148,7 +154,8 @@ function runMissingGradeReminderJob(): int {
                 sendResendEmail(
                     $student['email'],
                     $subject,
-                    missingGradeReminderHtml($student['name'], $student['courses'])
+                    missingGradeReminderHtml($student['name'], $student['courses']),
+                    "missing-grade-reminder/{$studentId}/{$today}"
                 );
                 $sentInsert->execute([$studentId, $today]);
                 if ($sentInsert->rowCount() !== 1) {
