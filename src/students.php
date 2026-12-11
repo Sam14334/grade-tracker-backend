@@ -467,6 +467,21 @@ function archiveSemesterName(array $input, bool $required = false): string {
     return $name;
 }
 
+function archiveSelectedIds(array $input, string $key): array {
+    if (!array_key_exists($key, $input)) return [];
+
+    $ids = $input[$key];
+    if (!is_array($ids) || !array_is_list($ids) || !$ids) {
+        throw new ApiException('Select at least one course to archive.', 422);
+    }
+    foreach ($ids as $id) {
+        if (!is_int($id) || $id < 1 || $id > 2147483647) {
+            throw new ApiException('Invalid course selection.', 422);
+        }
+    }
+    return array_values(array_unique($ids));
+}
+
 function studentArchive(int $userId): array {
     $stmt = db()->prepare("
         SELECT a.archive_id, a.enrollment_id, a.semester_name, a.snapshot::text AS snapshot, a.archived_at,
@@ -570,8 +585,11 @@ function archiveEnrollmentSnapshot(PDO $conn, int $userId, int $enrollmentId, st
 
 function archiveStudentSemester(int $userId, array $input): array {
     $semesterName = archiveSemesterName($input, true);
-    if (array_key_exists('enrollmentIds', $input)) {
-        throw new ApiException('This action archives the whole semester. Reload the page and try again.', 422);
+    $selectedIds = archiveSelectedIds($input, 'enrollmentIds');
+    $selection = '';
+    if ($selectedIds) {
+        $placeholders = implode(', ', array_fill(0, count($selectedIds), '?'));
+        $selection = "AND ec.enrollment_id IN ($placeholders)";
     }
 
     $conn = db();
@@ -581,6 +599,7 @@ function archiveStudentSemester(int $userId, array $input): array {
             SELECT ec.enrollment_id, ec.template_id
             FROM enrolled_courses ec
             WHERE ec.user_id = ? AND ec.is_archived = FALSE
+              $selection
               AND NOT EXISTS (
                   SELECT 1 FROM professor_archived_templates p
                   WHERE p.template_id = ec.template_id AND p.restored_at IS NULL
@@ -588,16 +607,17 @@ function archiveStudentSemester(int $userId, array $input): array {
             ORDER BY ec.enrollment_id
             FOR UPDATE OF ec
         ");
-        $stmt->execute([$userId]);
+        $stmt->execute([$userId, ...$selectedIds]);
         $courses = $stmt->fetchAll();
-        if (!$courses) throw new ApiException('There are no active courses to archive.', 409);
-
-        lockStudentArchiveTemplates($conn, $courses);
+        if ($courses) lockStudentArchiveTemplates($conn, $courses);
         $archives = [];
         foreach ($courses as $course) {
             // A professor may have finished archiving the class while the enrollment locks were acquired.
             if (enrollmentIsProfessorArchived($conn, (int)$course['template_id'])) continue;
             $archives[] = archiveEnrollmentSnapshot($conn, $userId, (int)$course['enrollment_id'], $semesterName);
+        }
+        if ($selectedIds && count($archives) !== count($selectedIds)) {
+            throw new ApiException('Some selected courses are no longer active. Reopen the archive dialog and try again.', 409);
         }
         if (!$archives) throw new ApiException('There are no active courses to archive.', 409);
         $conn->commit();
