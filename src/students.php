@@ -291,6 +291,10 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
                 $errors[] = 'Each component must have at least one entry row.';
                 continue;
             }
+            if ($component['is_exam'] && count($rows) > 1) {
+                $errors[] = $component['name'] . ': exam components can have only one entry row.';
+                continue;
+            }
 
             foreach (array_values($rows) as $index => $row) {
                 if (!is_array($row) ||
@@ -309,11 +313,11 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
                 // A completely blank score row is a placeholder, not a zero.
                 if ($raw === '' && $max === '') continue;
 
-                $validMax = filter_var($max, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 2147483647]]);
+                $validMax = filter_var($max, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 500]]);
                 $titleLength = preg_match_all('/./us', $title);
-                if ($titleLength === false || $titleLength > 100 || !preg_match('/^\d{1,7}(?:\.\d{1,2})?$/D', $raw) ||
-                    $validMax === false || (float)$raw > $validMax) {
-                    $errors[] = $component['name'] . ': use a score from 0 to the maximum (up to two decimal places), a positive whole-number maximum, and an entry name of at most 100 characters.';
+                if ($titleLength === false || $titleLength > 100 || !preg_match('/^\d{1,3}$/D', $raw) ||
+                    (int)$raw > 500 || $validMax === false || (int)$raw > $validMax) {
+                    $errors[] = $component['name'] . ': use a whole-number score from 0 to 500 and no higher than the maximum, a positive whole-number maximum up to 500, and an entry name of at most 100 characters.';
                     continue;
                 }
 
@@ -467,6 +471,21 @@ function archiveSemesterName(array $input, bool $required = false): string {
     return $name;
 }
 
+function archiveSelectedIds(array $input, string $key): array {
+    if (!array_key_exists($key, $input)) return [];
+
+    $ids = $input[$key];
+    if (!is_array($ids) || !array_is_list($ids) || !$ids) {
+        throw new ApiException('Select at least one course to archive.', 422);
+    }
+    foreach ($ids as $id) {
+        if (!is_int($id) || $id < 1 || $id > 2147483647) {
+            throw new ApiException('Invalid course selection.', 422);
+        }
+    }
+    return array_values(array_unique($ids));
+}
+
 function studentArchive(int $userId): array {
     $stmt = db()->prepare("
         SELECT a.archive_id, a.enrollment_id, a.semester_name, a.snapshot::text AS snapshot, a.archived_at,
@@ -491,7 +510,12 @@ function studentArchive(int $userId): array {
                     'units', gt.course_unit
                 ),
                 'result', (
-                    SELECT jsonb_build_object('grade', member->'grade', 'status', member->'status')
+                    SELECT jsonb_build_object(
+                        'grade', member->'grade',
+                        'status', member->'status',
+                        'periods', member->'periods',
+                        'componentResults', member->'components'
+                    )
                     FROM jsonb_array_elements(
                         CASE WHEN jsonb_typeof(p.snapshot #> '{course,students}') = 'array'
                             THEN p.snapshot #> '{course,students}' ELSE '[]'::jsonb END
@@ -516,6 +540,12 @@ function studentArchive(int $userId): array {
         }
         if (!isset($snapshot['course']) || !is_array($snapshot['course'])) {
             throw new RuntimeException('An archived course snapshot is invalid.');
+        }
+        if (is_array($snapshot['components'] ?? null) && is_array($snapshot['entries'] ?? null)) {
+            $scores = array_merge(...array_values($snapshot['entries']));
+            $performance = summarizeComponentPerformance($snapshot['components'], $scores);
+            $snapshot['result'] ??= $snapshot['course']['result'] ?? [];
+            $snapshot['result']['componentResults'] = $performance['components'];
         }
         $snapshot['course']['isArchived'] = true;
         $name = $row['semester_name'];
@@ -570,8 +600,11 @@ function archiveEnrollmentSnapshot(PDO $conn, int $userId, int $enrollmentId, st
 
 function archiveStudentSemester(int $userId, array $input): array {
     $semesterName = archiveSemesterName($input, true);
-    if (array_key_exists('enrollmentIds', $input)) {
-        throw new ApiException('This action archives the whole semester. Reload the page and try again.', 422);
+    $selectedIds = archiveSelectedIds($input, 'enrollmentIds');
+    $selection = '';
+    if ($selectedIds) {
+        $placeholders = implode(', ', array_fill(0, count($selectedIds), '?'));
+        $selection = "AND ec.enrollment_id IN ($placeholders)";
     }
 
     $conn = db();
@@ -581,6 +614,7 @@ function archiveStudentSemester(int $userId, array $input): array {
             SELECT ec.enrollment_id, ec.template_id
             FROM enrolled_courses ec
             WHERE ec.user_id = ? AND ec.is_archived = FALSE
+              $selection
               AND NOT EXISTS (
                   SELECT 1 FROM professor_archived_templates p
                   WHERE p.template_id = ec.template_id AND p.restored_at IS NULL
@@ -588,16 +622,17 @@ function archiveStudentSemester(int $userId, array $input): array {
             ORDER BY ec.enrollment_id
             FOR UPDATE OF ec
         ");
-        $stmt->execute([$userId]);
+        $stmt->execute([$userId, ...$selectedIds]);
         $courses = $stmt->fetchAll();
-        if (!$courses) throw new ApiException('There are no active courses to archive.', 409);
-
-        lockStudentArchiveTemplates($conn, $courses);
+        if ($courses) lockStudentArchiveTemplates($conn, $courses);
         $archives = [];
         foreach ($courses as $course) {
             // A professor may have finished archiving the class while the enrollment locks were acquired.
             if (enrollmentIsProfessorArchived($conn, (int)$course['template_id'])) continue;
             $archives[] = archiveEnrollmentSnapshot($conn, $userId, (int)$course['enrollment_id'], $semesterName);
+        }
+        if ($selectedIds && count($archives) !== count($selectedIds)) {
+            throw new ApiException('Some selected courses are no longer active. Reopen the archive dialog and try again.', 409);
         }
         if (!$archives) throw new ApiException('There are no active courses to archive.', 409);
         $conn->commit();

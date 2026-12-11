@@ -121,8 +121,11 @@ function professorArchive(int $professorId): array {
 
 function archiveProfessorSemester(int $professorId, array $input): array {
     $semesterName = archiveSemesterName($input, true);
-    if (array_key_exists('templateIds', $input)) {
-        throw new ApiException('This action archives the whole semester. Reload the page and try again.', 422);
+    $selectedIds = archiveSelectedIds($input, 'templateIds');
+    $selection = '';
+    if ($selectedIds) {
+        $placeholders = implode(', ', array_fill(0, count($selectedIds), '?'));
+        $selection = "AND gt.template_id IN ($placeholders)";
     }
 
     $conn = db();
@@ -132,6 +135,7 @@ function archiveProfessorSemester(int $professorId, array $input): array {
             SELECT gt.template_id
             FROM grade_templates gt
             WHERE gt.user_id = ?
+              $selection
               AND NOT EXISTS (
                   SELECT 1 FROM professor_archived_templates p
                   WHERE p.template_id = gt.template_id AND p.restored_at IS NULL
@@ -139,7 +143,7 @@ function archiveProfessorSemester(int $professorId, array $input): array {
             ORDER BY gt.template_id
             FOR UPDATE OF gt
         ");
-        $stmt->execute([$professorId]);
+        $stmt->execute([$professorId, ...$selectedIds]);
         $templateIds = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
         $standingById = array_column(professorStandings($professorId)['courses'], null, 'id');
@@ -164,6 +168,9 @@ function archiveProfessorSemester(int $professorId, array $input): array {
                 'semesterName' => $semesterName,
                 'archivedAt' => $archive['archived_at'],
             ];
+        }
+        if ($selectedIds && count($archives) !== count($selectedIds)) {
+            throw new ApiException('Some selected classes are no longer active. Reopen the archive dialog and try again.', 409);
         }
         if (!$archives) throw new ApiException('There are no active classes to archive.', 409);
         $conn->commit();
