@@ -387,10 +387,26 @@ function templateDetailPayload(PDO $conn, int $templateId, int $userId): array {
         $lockedComponents[$period] = loadUsedTemplateComponentIds($conn, $templateId, $period);
     }
     $counts = templateEnrollmentCounts($conn, $userId, $templateId);
+    $studentsStmt = $conn->prepare("
+        SELECT u.full_name, u.email
+        FROM enrolled_courses ec
+        JOIN users u ON u.user_id = ec.user_id
+        WHERE ec.template_id = ? AND ec.user_id <> ? AND u.role_id <> 2
+        ORDER BY u.full_name, u.email
+    ");
+    $studentsStmt->execute([$templateId, $userId]);
+    $students = [];
+    foreach ($studentsStmt as $studentRow) {
+        $students[] = [
+            'student' => $studentRow['full_name'] ?: $studentRow['email'],
+            'email' => $studentRow['email'],
+        ];
+    }
 
     return [
         'template' => templatePayload($conn, $row, $counts[$templateId] ?? 0),
         'lockedComponents' => $lockedComponents,
+        'students' => $students,
     ];
 }
 
