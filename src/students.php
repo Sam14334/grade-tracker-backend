@@ -510,7 +510,12 @@ function studentArchive(int $userId): array {
                     'units', gt.course_unit
                 ),
                 'result', (
-                    SELECT jsonb_build_object('grade', member->'grade', 'status', member->'status')
+                    SELECT jsonb_build_object(
+                        'grade', member->'grade',
+                        'status', member->'status',
+                        'periods', member->'periods',
+                        'componentResults', member->'components'
+                    )
                     FROM jsonb_array_elements(
                         CASE WHEN jsonb_typeof(p.snapshot #> '{course,students}') = 'array'
                             THEN p.snapshot #> '{course,students}' ELSE '[]'::jsonb END
@@ -535,6 +540,12 @@ function studentArchive(int $userId): array {
         }
         if (!isset($snapshot['course']) || !is_array($snapshot['course'])) {
             throw new RuntimeException('An archived course snapshot is invalid.');
+        }
+        if (is_array($snapshot['components'] ?? null) && is_array($snapshot['entries'] ?? null)) {
+            $scores = array_merge(...array_values($snapshot['entries']));
+            $performance = summarizeComponentPerformance($snapshot['components'], $scores);
+            $snapshot['result'] ??= $snapshot['course']['result'] ?? [];
+            $snapshot['result']['componentResults'] = $performance['components'];
         }
         $snapshot['course']['isArchived'] = true;
         $name = $row['semester_name'];
