@@ -6,6 +6,8 @@ $router->get('/health', function (): void {
     jsonSuccess(['status' => 'ok']);
 });
 
+$router->post('/jobs/missing-grade-reminders', 'missingGradeReminderController');
+
 // Authentication and email verification
 $router->get('/auth/session', 'authSessionController');
 $router->post('/auth/register', 'authRegisterController');

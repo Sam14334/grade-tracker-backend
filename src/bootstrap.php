@@ -60,3 +60,4 @@ require_once __DIR__ . '/templates.php';
 require_once __DIR__ . '/professors.php';
 require_once __DIR__ . '/students.php';
 require_once __DIR__ . '/grades.php';
+require_once __DIR__ . '/reminders.php';
