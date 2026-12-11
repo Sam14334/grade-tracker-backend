@@ -291,6 +291,10 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
                 $errors[] = 'Each component must have at least one entry row.';
                 continue;
             }
+            if ($component['is_exam'] && count($rows) > 1) {
+                $errors[] = $component['name'] . ': exam components can have only one entry row.';
+                continue;
+            }
 
             foreach (array_values($rows) as $index => $row) {
                 if (!is_array($row) ||
@@ -309,11 +313,11 @@ function saveCourseScores(int $userId, int $enrollmentId, array $input): array {
                 // A completely blank score row is a placeholder, not a zero.
                 if ($raw === '' && $max === '') continue;
 
-                $validMax = filter_var($max, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 2147483647]]);
+                $validMax = filter_var($max, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 500]]);
                 $titleLength = preg_match_all('/./us', $title);
-                if ($titleLength === false || $titleLength > 100 || !preg_match('/^\d{1,7}(?:\.\d{1,2})?$/D', $raw) ||
-                    $validMax === false || (float)$raw > $validMax) {
-                    $errors[] = $component['name'] . ': use a score from 0 to the maximum (up to two decimal places), a positive whole-number maximum, and an entry name of at most 100 characters.';
+                if ($titleLength === false || $titleLength > 100 || !preg_match('/^\d{1,3}$/D', $raw) ||
+                    (int)$raw > 500 || $validMax === false || (int)$raw > $validMax) {
+                    $errors[] = $component['name'] . ': use a whole-number score from 0 to 500 and no higher than the maximum, a positive whole-number maximum up to 500, and an entry name of at most 100 characters.';
                     continue;
                 }
 
