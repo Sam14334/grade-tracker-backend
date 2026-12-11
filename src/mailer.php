@@ -1,7 +1,7 @@
 <?php
 
 declare(strict_types=1);
-function sendResendEmail(string $to, string $subject, string $html): bool {
+function sendResendEmail(string $to, string $subject, string $html, ?string $idempotencyKey = null): bool {
     $api_key = requiredConfig('RESEND_API_KEY');
     $from = requiredConfig('RESEND_FROM_EMAIL');
 
@@ -13,14 +13,19 @@ function sendResendEmail(string $to, string $subject, string $html): bool {
         'html' => $html,
     ]);
 
+    $headers = [
+        'Authorization: Bearer ' . $api_key,
+        'Content-Type: application/json',
+    ];
+    if ($idempotencyKey !== null) {
+        $headers[] = 'Idempotency-Key: ' . $idempotencyKey;
+    }
+
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => $payload,
-        CURLOPT_HTTPHEADER => [
-            'Authorization: Bearer ' . $api_key,
-            'Content-Type: application/json',
-        ],
+        CURLOPT_HTTPHEADER => $headers,
         CURLOPT_TIMEOUT => 15,
     ]);
 
