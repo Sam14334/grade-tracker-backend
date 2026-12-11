@@ -11,7 +11,7 @@ RUN printf '<Directory /var/www/html>\n    AllowOverride All\n</Directory>\n' > 
 RUN sed -i 's/80/10000/g' /etc/apache2/ports.conf /etc/apache2/sites-available/000-default.conf
 
 # Forward environment variables from container/Render to PHP getenv().
-RUN echo "PassEnv DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD DB_SSLMODE RESEND_API_KEY RESEND_FROM_EMAIL APP_ALLOWED_ORIGIN" >> /etc/apache2/conf-enabled/environment.conf
+RUN echo "PassEnv DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD DB_SSLMODE RESEND_API_KEY RESEND_FROM_EMAIL APP_ALLOWED_ORIGIN REMINDER_CRON_SECRET" >> /etc/apache2/conf-enabled/environment.conf
 
 WORKDIR /var/www/html
 COPY . /var/www/html/
