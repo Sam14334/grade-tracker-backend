@@ -108,6 +108,13 @@ function runMissingGradeReminderJob(): ?array {
         requiredConfig('RESEND_FROM_EMAIL');
 
         $today = gmdate('Y-m-d');
+        // Separate databases can have the same student IDs and share a Resend account.
+        $databaseScope = hash('sha256', implode('|', [
+            requiredConfig('DB_HOST'),
+            requiredConfig('DB_PORT'),
+            requiredConfig('DB_NAME'),
+            requiredConfig('DB_USER'),
+        ]));
         $sentCheck = $conn->prepare("
             SELECT 1 FROM missing_grade_reminder_deliveries
             WHERE user_id = ? AND reminder_date = CAST(? AS DATE)
@@ -140,7 +147,7 @@ function runMissingGradeReminderJob(): ?array {
                     $student['email'],
                     $subject,
                     missingGradeReminderHtml($student['name'], $student['courses']),
-                    "missing-grade-reminder/{$studentId}/{$today}"
+                    "missing-grade-reminder/{$databaseScope}/{$studentId}/{$today}"
                 );
                 $sentInsert->execute([$studentId, $today]);
                 if ($sentInsert->rowCount() !== 1) {
