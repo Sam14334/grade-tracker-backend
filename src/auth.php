@@ -169,6 +169,60 @@ function otpDeleteByEmail(PDO $conn, string $email): void {
     $stmt->execute([$email]);
 }
 
+function userUpdatePassword(PDO $conn, string $email, string $passwordHash): void {
+    $stmt = $conn->prepare("UPDATE users SET password_hash = ? WHERE email = ?");
+    $stmt->execute([$passwordHash, $email]);
+}
+
+function passwordResetFindByEmail(PDO $conn, string $email): ?array {
+    $stmt = $conn->prepare("SELECT * FROM password_resets WHERE email = ? LIMIT 1");
+    $stmt->execute([$email]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+function passwordResetUpsert(PDO $conn, string $email, string $otpCode, string $expiresAt): void {
+    $stmt = $conn->prepare("
+        INSERT INTO password_resets (email, otp_code, expires_at, resend_count, failed_attempts, last_resend_at)
+        VALUES (?, ?, ?, 0, 0, CURRENT_TIMESTAMP)
+        ON CONFLICT (email) DO UPDATE SET
+            otp_code = EXCLUDED.otp_code,
+            expires_at = EXCLUDED.expires_at,
+            created_at = CURRENT_TIMESTAMP,
+            resend_count = 0,
+            failed_attempts = 0,
+            last_resend_at = CURRENT_TIMESTAMP
+    ");
+    $stmt->execute([$email, $otpCode, $expiresAt]);
+}
+
+function passwordResetUpdateFailedAttempts(PDO $conn, string $email, int $failedAttempts): void {
+    $stmt = $conn->prepare("UPDATE password_resets SET failed_attempts = ? WHERE email = ?");
+    $stmt->execute([$failedAttempts, $email]);
+}
+
+function passwordResetUpdateCode(PDO $conn, string $email, string $otpCode, string $expiresAt, int $resendCount): void {
+    $stmt = $conn->prepare("
+        UPDATE password_resets
+        SET otp_code = ?,
+            expires_at = ?,
+            resend_count = ?,
+            last_resend_at = CURRENT_TIMESTAMP
+        WHERE email = ?
+    ");
+    $stmt->execute([$otpCode, $expiresAt, $resendCount, $email]);
+}
+
+function passwordResetDeleteByEmail(PDO $conn, string $email): void {
+    $stmt = $conn->prepare("DELETE FROM password_resets WHERE email = ?");
+    $stmt->execute([$email]);
+}
+
+function isOfficialPupEmail(string $email): bool {
+    $domain = emailDomain($email);
+    return $domain === 'iskolarngbayan.pup.edu.ph' || $domain === 'pup.edu.ph';
+}
+
 // auth route handlers
 function authSessionController(): void {
     $user = currentUser();
@@ -177,6 +231,7 @@ function authSessionController(): void {
         'user' => $user,
         'csrfToken' => csrfToken(),
         'pendingOtpEmail' => $_SESSION['pending_otp_email'] ?? null,
+        'pendingResetEmail' => $_SESSION['pending_reset_email'] ?? null,
     ]);
 }
 
@@ -395,7 +450,7 @@ function authLoginController(): void {
         }
 
         loginUser($user);
-        unset($_SESSION['pending_otp_email']);
+        unset($_SESSION['pending_otp_email'], $_SESSION['pending_reset_email']);
 
         jsonSuccess([
             'user' => currentUser(),
@@ -417,4 +472,173 @@ function authLoginController(): void {
 function authLogoutController(): void {
     logoutUser();
     jsonSuccess(['redirect' => 'index.html']);
+}
+
+function authForgotPasswordController(): void {
+    if (currentUser() !== null) {
+        throw new ApiException('You are already signed in.', 403);
+    }
+
+    $input = requestData();
+    $email = normalizedEmail($input['email'] ?? '');
+    if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        throw new ApiException('Please enter a valid email address.', 422);
+    }
+    if (!isOfficialPupEmail($email)) {
+        throw new ApiException('Password reset requires an official @iskolarngbayan.pup.edu.ph or @pup.edu.ph email address.', 422);
+    }
+
+    $conn = db();
+    $user = userFindWithRole($conn, $email);
+    if (!$user) {
+        throw new ApiException('No account found with this email address.', 404);
+    }
+
+    // Cooldown check (60 seconds), matching registration OTP.
+    $cooldown = 60;
+    $existing = passwordResetFindByEmail($conn, $email);
+    if ($existing) {
+        $lastSent = !empty($existing['last_resend_at'])
+            ? (int)strtotime($existing['last_resend_at'])
+            : (!empty($existing['created_at']) ? (int)strtotime($existing['created_at']) : 0);
+        $elapsed = time() - $lastSent;
+        if ($elapsed < $cooldown) {
+            $_SESSION['pending_reset_email'] = $email;
+            jsonSuccess([
+                'email' => $email,
+                'cooldown' => $cooldown - $elapsed,
+                'message' => 'A reset code was already sent. Please check your email.',
+            ]);
+            return;
+        }
+    }
+
+    $otpCode = sprintf("%06d", random_int(100000, 999999));
+    passwordResetUpsert($conn, $email, $otpCode, otpExpiresAt());
+
+    $fullName = !empty($user['full_name']) ? (string)$user['full_name'] : $email;
+    try {
+        sendResendEmail($email, 'Your GradeSeer Password Reset Code', passwordResetEmailHtml($fullName, $otpCode));
+    } catch (Exception $e) {
+        passwordResetDeleteByEmail($conn, $email);
+        error_log('Resend password reset error: ' . $e->getMessage());
+        throw new ApiException('Could not send the password reset email. Please try again.', 502);
+    }
+
+    $_SESSION['pending_reset_email'] = $email;
+    jsonSuccess([
+        'email' => $email,
+        'cooldown' => $cooldown,
+        'message' => 'A 6-digit confirmation code has been sent to your email.',
+    ]);
+}
+
+function authResendResetOtpController(): void {
+    $email = strtolower(trim((string)($_SESSION['pending_reset_email'] ?? '')));
+    if ($email === '' || currentUser() !== null) {
+        throw new ApiException('Please request a password reset first.', 403);
+    }
+
+    $conn = db();
+    $pending = passwordResetFindByEmail($conn, $email);
+    if (!$pending) {
+        throw new ApiException('No pending password reset found for this email.', 404);
+    }
+
+    $cooldown = 60;
+    $lastSent = !empty($pending['last_resend_at'])
+        ? (int)strtotime($pending['last_resend_at'])
+        : (!empty($pending['created_at']) ? (int)strtotime($pending['created_at']) : 0);
+
+    $timeSinceLast = time() - $lastSent;
+    if ($timeSinceLast < $cooldown) {
+        $remaining = $cooldown - $timeSinceLast;
+        throw new ApiException("Please wait {$remaining}s before requesting a new code.", 429, ['retry_after' => $remaining]);
+    }
+
+    $maxResends = 5;
+    $currentResends = (int)($pending['resend_count'] ?? 0);
+    if ($currentResends >= $maxResends) {
+        throw new ApiException("Maximum resend limit reached ({$maxResends} attempts). Please request a new password reset.", 429);
+    }
+
+    $user = userFindWithRole($conn, $email);
+    $fullName = ($user && !empty($user['full_name'])) ? (string)$user['full_name'] : $email;
+
+    $newOtp = sprintf("%06d", random_int(100000, 999999));
+    $newResends = $currentResends + 1;
+    passwordResetUpdateCode($conn, $email, $newOtp, otpExpiresAt(), $newResends);
+
+    try {
+        sendResendEmail($email, 'Your New GradeSeer Password Reset Code', passwordResetEmailHtml($fullName, $newOtp));
+    } catch (Exception $e) {
+        error_log('Resend password reset error: ' . $e->getMessage());
+        throw new ApiException('Could not send the password reset email. Please try again.', 502);
+    }
+
+    $remainingResends = $maxResends - $newResends;
+    jsonSuccess([
+        'message' => "A new confirmation code has been sent. ({$remainingResends} resend(s) remaining)",
+        'cooldown' => $cooldown,
+    ]);
+}
+
+function authResetPasswordController(): void {
+    $email = strtolower(trim((string)($_SESSION['pending_reset_email'] ?? '')));
+    if ($email === '' || currentUser() !== null) {
+        throw new ApiException('Please request a password reset first.', 403);
+    }
+
+    $input = requestData();
+    $otp = trim((string)($input['otp'] ?? ''));
+    $password = (string)($input['password'] ?? '');
+    $confirmPassword = (string)($input['confirmPassword'] ?? '');
+
+    if ($otp === '' || $password === '' || $confirmPassword === '') {
+        throw new ApiException('Confirmation code and new password are required.', 422);
+    }
+    if (strlen($password) < 6) {
+        throw new ApiException('Password must be at least 6 characters long.', 422);
+    }
+    if ($password !== $confirmPassword) {
+        throw new ApiException('Passwords do not match.', 422);
+    }
+
+    $conn = db();
+    $pending = passwordResetFindByEmail($conn, $email);
+    if (!$pending) {
+        throw new ApiException('No pending password reset found for this email.', 404);
+    }
+
+    if (strtotime($pending['expires_at']) < time()) {
+        throw new ApiException('Confirmation code has expired. Please request a new one.', 422);
+    }
+
+    if (!hash_equals((string)$pending['otp_code'], $otp)) {
+        $failedAttempts = (int)($pending['failed_attempts'] ?? 0) + 1;
+        $maxAttempts = 5;
+
+        if ($failedAttempts >= $maxAttempts) {
+            passwordResetDeleteByEmail($conn, $email);
+            unset($_SESSION['pending_reset_email']);
+            throw new ApiException(
+                "Too many incorrect attempts ({$maxAttempts}/{$maxAttempts}). Reset session expired for security. Please request a new code.",
+                422,
+                ['locked' => true]
+            );
+        }
+
+        passwordResetUpdateFailedAttempts($conn, $email, $failedAttempts);
+        $remaining = $maxAttempts - $failedAttempts;
+        throw new ApiException("Invalid confirmation code. {$remaining} attempt(s) remaining.", 422, ['attempts_remaining' => $remaining]);
+    }
+
+    userUpdatePassword($conn, $email, password_hash($password, PASSWORD_DEFAULT));
+    passwordResetDeleteByEmail($conn, $email);
+    unset($_SESSION['pending_reset_email']);
+
+    jsonSuccess([
+        'email' => $email,
+        'message' => 'Password reset successfully! You can now log in.',
+    ]);
 }
