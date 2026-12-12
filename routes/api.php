@@ -13,6 +13,9 @@ $router->get('/auth/session', 'authSessionController');
 $router->post('/auth/register', 'authRegisterController');
 $router->post('/auth/verify-otp', 'authVerifyOtpController');
 $router->post('/auth/resend-otp', 'authResendOtpController');
+$router->post('/auth/forgot-password', 'authForgotPasswordController');
+$router->post('/auth/resend-reset-otp', 'authResendResetOtpController');
+$router->post('/auth/reset-password', 'authResetPasswordController');
 $router->post('/auth/login', 'authLoginController');
 $router->post('/auth/logout', 'authLogoutController');
 
